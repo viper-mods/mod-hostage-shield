@@ -1,0 +1,2560 @@
+//! Hostage Shield (`viper_hostage_shield` v0.1.1) for GTA VI (VIper).
+//!
+//! Hold any nearby living human ped as a hostage / human shield anywhere in freeroam
+//! (outside of robberies), with full **Keyboard** and **PS5 (DualSense) / Xbox Controller**
+//! support:
+//! - **Grab / Release Hostage (`grab_hostage`, default `Alt+H` | Controller: `L1/LB + Triangle/Y` or `D-Pad Right`)**:
+//!   - Grabs the closest eligible living human ped on foot within configurable range
+//!     (`2.5m` / `3.5m` / `4.5m`), skipping the player, peds in vehicles, and your partner
+//!     (Jason/Lucia) when `Protect Partner` is enabled.
+//!   - Smoothly locks the hostage directly in front of the player (`~0.68m` forward offset),
+//!     matching player facing yaw, clearing combat/flee tasks, and applying a terrified
+//!     hands-up procedural RAGE9 `crSkeleton` posture + `FacialController` expression.
+//!   - Pressing `Alt+H` (or the controller bind / menu row) again releases them cleanly
+//!     and sends them fleeing in panic (`Ped::flee_from`).
+//! - **Shoot at Enemies While Holding Hostage**:
+//!   - Full native firearm aiming and shooting over the hostage's shoulder (hostage shifts
+//!     slightly left when aiming for a clean sightline).
+//!   - **Human Shield Damage Absorption** (toggleable, default On): reduces incoming frontal
+//!     bullet damage to the player, transfers a share of incoming hits onto the hostage's
+//!     health, and makes nearby cops/hostiles briefly hesitate.
+//! - **Throw / Shove Hostage (`throw_hostage`, default `Alt+J` | Controller: `L1/LB + Circle/B` or `D-Pad Left`)**:
+//!   - Releases the hostage and launches them forward along the camera/facing direction with
+//!     a crisp shove velocity impulse + physics force (`Normal` / `Strong` / `Light` presets).
+//! - **Execute / Shoot Hostage (`execute_hostage`, default `Alt+X` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
+//!   - Fires a point-blank shot into the held hostage via GTA VI's verified
+//!     `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` native (with lethal fallback) and
+//!     releases them cleanly.
+//! - **PS5 DualSense & Xbox Controller Support**:
+//!   - Reads both `viper::pad::read_game_pad` (XInput Xbox + native PS5 DualSense HID via
+//!     `viper_kbm`) and GTA VI native gameplay pad controls (Darner, LARP, DS4Windows, Steam
+//!     Input, raw USB/BT pads), with selectable presets (`L1/LB + Face Buttons`, `D-Pad Controls`,
+//!     or `Off`), edge-triggering + 250ms debounce, and automatic menu-open suppression.
+//! - **Auto-Release & Clean Unload**:
+//!   - Automatically releases if the player enters a vehicle, dies/downed, swims, ragdolls,
+//!     enters a cutscene, or the hostage dies. Restores all overrides cleanly on `on_unload`.
+
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::audio;
+use viper::camera;
+use viper::controls::{self, Control};
+use viper::facial::{
+    quat_from_euler, quat_mul, quat_normalize, FacialController, FacialPreset, SkeletonBufferView,
+};
+use viper::glb::bones as skel_bones;
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::native_mesh;
+use viper::pad::{self, PadButton, PadState};
+use viper::query::Force;
+use viper::{
+    Chord, DamageType, DeathState, Flow, Game, Key, Mod, Model, Ped, Result, TaskId, TaskKind,
+    Vec3,
+};
+use viper_rt::command::{self as raw, Args, Handle};
+use viper_rt::config::Config;
+use viper_rt::link::game_addr;
+use viper_rt::math;
+#[cfg(not(test))]
+use viper_rt::sys;
+
+#[cfg(not(test))]
+viper::register!(register);
+
+const MOD_VERSION: &str = "0.1.1";
+
+// GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
+// so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
+const CTRL_OPEN_WHEEL_MENU: Control = Control::named("INPUT_OPEN_WHEEL_MENU");
+const CTRL_SELECT_WEAPON: Control = Control::named("INPUT_SELECT_WEAPON");
+const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
+const CTRL_FRONTEND_Y: Control = Control::named("INPUT_FRONTEND_Y");
+const CTRL_FRONTEND_CANCEL: Control = Control::named("INPUT_FRONTEND_CANCEL");
+const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");
+const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
+const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
+const CTRL_FRONTEND_DOWN: Control = Control::named("INPUT_FRONTEND_DOWN");
+const CTRL_MELEE_ATTACK: Control = Control::named("INPUT_MELEE_ATTACK");
+const CTRL_MELEE_ATTACK_LIGHT: Control = Control::named("INPUT_MELEE_ATTACK_LIGHT");
+const CTRL_MELEE_BLOCK: Control = Control::named("INPUT_MELEE_BLOCK");
+const CTRL_DETONATE: Control = Control::named("INPUT_DETONATE");
+const CTRL_CHARACTER_WHEEL: Control = Control::named("INPUT_CHARACTER_WHEEL");
+const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");
+
+// Default hotkeys seeded into `mods/viper_hostage_shield.toml` under `[keys]`.
+const DEFAULT_KEY_GRAB: &str = "Alt+H";
+const DEFAULT_KEY_THROW: &str = "Alt+J";
+const DEFAULT_KEY_EXECUTE: &str = "Alt+X";
+
+// Verified GTA VI 1.0.2.1 protagonist model hashes (`player_story000_01` = Jason, `player_story000_00` = Lucia).
+const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
+const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+
+// Verified GTA VI 1.0.2.1 native hashes.
+const NATIVE_VI_GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+const NATIVE_IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
+const NATIVE_GET_RELATIONSHIP_BETWEEN_PEDS: u64 = 0xF150_8EDE_145A_52C5;
+const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
+const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
+
+// Verified GTA VI 1.0.2.1 frontend audio hashes.
+const MENU_SOUNDS: u32 = 0xC39B_8368;
+const SOUND_OK: u32 = 0x2290_93E8;
+const SOUND_NO: u32 = 0x9437_2832;
+
+// Fallback pistol weapon hash (`WEAPON_PISTOL`) if shooting point-blank without a detected firearm hash.
+const FALLBACK_PISTOL_HASH: u32 = 0x1B06_D571;
+
+// Relationship level: Hate (hostile enemies / cops actively attacking).
+const REL_HATE: u32 = 5;
+
+// Hostage positioning & physics constants.
+const HOSTAGE_FORWARD_OFFSET_M: f32 = 0.68;
+const HOSTAGE_AIM_LATERAL_OFFSET_M: f32 = -0.14;
+const HOSTAGE_AIM_CROUCH_Z_OFFSET_M: f32 = -0.05;
+const HOSTAGE_ANCHOR_LERP_ALPHA: f32 = 0.55;
+const HOSTAGE_SNAP_DIST_M: f32 = 2.8;
+const WATER_SURFACE_MARGIN_M: f32 = 0.35;
+const PLAYER_RAGDOLL_FALL_VEL_Z: f32 = -6.5;
+
+// Human shield damage absorption & cop hesitation tuning.
+const SHIELD_PLAYER_BULLET_MULT: f32 = 0.40;
+const SHIELD_ABSORB_FRACTION: f32 = 0.65;
+const SHIELD_TRANSFER_FRACTION: f32 = 0.85;
+const COP_HESITATION_RADIUS_M: f32 = 26.0;
+const COP_HESITATION_SCAN_MS: u64 = 350;
+const COP_HESITATION_PER_PED_COOLDOWN_MS: u64 = 3_200;
+const COP_HESITATION_PAUSE_MS: u32 = 650;
+
+// Timing constants.
+const TICK_INTERVAL_MS: u64 = 16;
+const POST_ACTION_COOLDOWN_MS: u64 = 350;
+const CONTROLLER_DEBOUNCE_MS: u64 = 250;
+const CHORD_SUPPRESS_TAIL_MS: u64 = 220;
+const TASK_REFRESH_INTERVAL_MS: u64 = 350;
+const MENU_REFRESH_MS: u64 = 250;
+
+// Grab range presets (meters).
+const GRAB_RANGE_PRESETS: [f32; 3] = [2.5, 3.5, 4.5];
+const GRAB_RANGE_LABELS: [&str; 3] = ["2.5m", "3.5m", "4.5m"];
+const DEFAULT_GRAB_RANGE_IDX: usize = 1; // 3.5m
+
+// Store keys (`g.store()`).
+const KEY_SHIELD_ABSORB: &str = "hostage_shield.shield_absorb";
+const KEY_PROTECT_PARTNER: &str = "hostage_shield.protect_partner";
+const KEY_GRAB_RANGE_IDX: &str = "hostage_shield.grab_range_idx";
+const KEY_THROW_POWER: &str = "hostage_shield.throw_power";
+const KEY_CONTROLLER_PRESET: &str = "hostage_shield.controller_preset";
+
+// Menu page & row constants.
+const PAGE_MAIN: u32 = 0;
+
+const ROW_STATUS: usize = 0;
+const ROW_GRAB_RELEASE: usize = 1;
+const ROW_THROW: usize = 2;
+const ROW_EXECUTE: usize = 3;
+const ROW_CONTROLLER_PRESET: usize = 4;
+const ROW_SHIELD_ABSORB: usize = 5;
+const ROW_PROTECT_PARTNER: usize = 6;
+const ROW_GRAB_RANGE: usize = 7;
+const ROW_THROW_POWER: usize = 8;
+
+// ---------------------------------------------------------------------------
+// Pure testable domain types, math, state machine, damage transfer & TOML seeding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThrowPower {
+    Normal,
+    Strong,
+    Light,
+}
+
+impl ThrowPower {
+    fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::Strong,
+            2 => Self::Light,
+            _ => Self::Normal,
+        }
+    }
+
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::Normal => 0,
+            Self::Strong => 1,
+            Self::Light => 2,
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::Normal => Self::Strong,
+            Self::Strong => Self::Light,
+            Self::Light => Self::Normal,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Strong => "Strong",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Returns `(horizontal_speed_mps, upward_speed_mps, impulse_force)` for throwing a hostage.
+    fn params(self) -> (f32, f32, f32) {
+        match self {
+            Self::Light => (7.5, 2.2, 6.0),
+            Self::Normal => (11.5, 3.2, 10.5),
+            Self::Strong => (16.0, 4.5, 15.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerPreset {
+    /// Hold L1/LB + Triangle/Y (Grab/Release), Circle/B (Throw), Square/X (Execute).
+    LbFace,
+    /// D-Pad Right (Grab/Release), D-Pad Left (Throw), D-Pad Down (Execute).
+    Dpad,
+    /// Controller shortcuts disabled (keyboard / menu only).
+    Off,
+}
+
+impl ControllerPreset {
+    fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::Dpad,
+            2 => Self::Off,
+            _ => Self::LbFace,
+        }
+    }
+
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::LbFace => 0,
+            Self::Dpad => 1,
+            Self::Off => 2,
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::LbFace => Self::Dpad,
+            Self::Dpad => Self::Off,
+            Self::Off => Self::LbFace,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LbFace => "L1/LB + Face Buttons",
+            Self::Dpad => "D-Pad Controls",
+            Self::Off => "Off",
+        }
+    }
+
+    fn grab_hint(self) -> Option<&'static str> {
+        match self {
+            Self::LbFace => Some("L1/LB + Tri/Y"),
+            Self::Dpad => Some("D-Pad Right"),
+            Self::Off => None,
+        }
+    }
+
+    fn throw_hint(self) -> Option<&'static str> {
+        match self {
+            Self::LbFace => Some("L1/LB + O/B"),
+            Self::Dpad => Some("D-Pad Left"),
+            Self::Off => None,
+        }
+    }
+
+    fn execute_hint(self) -> Option<&'static str> {
+        match self {
+            Self::LbFace => Some("L1/LB + Sq/X"),
+            Self::Dpad => Some("D-Pad Down"),
+            Self::Off => None,
+        }
+    }
+}
+
+/// Logical controller buttons merged from `viper::pad::read_game_pad` and GTA VI native controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControllerInput {
+    lb: bool,
+    face_y: bool,
+    face_b: bool,
+    face_x: bool,
+    dpad_right: bool,
+    dpad_left: bool,
+    dpad_down: bool,
+}
+
+impl ControllerInput {
+    fn from_pad(pad: &PadState) -> Self {
+        Self {
+            lb: pad.is_button_down(PadButton::Lb),
+            face_y: pad.is_button_down(PadButton::Y),
+            face_b: pad.is_button_down(PadButton::B),
+            face_x: pad.is_button_down(PadButton::X),
+            dpad_right: pad.is_button_down(PadButton::Right),
+            dpad_left: pad.is_button_down(PadButton::Left),
+            dpad_down: pad.is_button_down(PadButton::Down),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            lb: self.lb || other.lb,
+            face_y: self.face_y || other.face_y,
+            face_b: self.face_b || other.face_b,
+            face_x: self.face_x || other.face_x,
+            dpad_right: self.dpad_right || other.dpad_right,
+            dpad_left: self.dpad_left || other.dpad_left,
+            dpad_down: self.dpad_down || other.dpad_down,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerAction {
+    GrabOrRelease,
+    Throw,
+    Execute,
+}
+
+/// Edge-triggered controller action detector with 250ms debounce and menu-open suppression.
+#[derive(Clone, Copy, Debug, Default)]
+struct ControllerPollState {
+    prev_grab: bool,
+    prev_throw: bool,
+    prev_execute: bool,
+    last_trigger_ms: u64,
+    has_triggered: bool,
+}
+
+impl ControllerPollState {
+    fn poll(
+        &mut self,
+        preset: ControllerPreset,
+        input: ControllerInput,
+        is_holding: bool,
+        menu_blocking: bool,
+        now_ms: u64,
+    ) -> Option<ControllerAction> {
+        let (raw_grab, raw_throw, raw_exec) = match preset {
+            ControllerPreset::Off => {
+                self.prev_grab = false;
+                self.prev_throw = false;
+                self.prev_execute = false;
+                return None;
+            }
+            ControllerPreset::LbFace => (
+                input.lb && input.face_y,
+                is_holding && input.lb && input.face_b,
+                is_holding && input.lb && input.face_x,
+            ),
+            ControllerPreset::Dpad => (
+                input.dpad_right,
+                is_holding && input.dpad_left,
+                is_holding && input.dpad_down,
+            ),
+        };
+
+        if menu_blocking {
+            // Sync held state while any VIper menu is open so closing the menu while a button
+            // is still held never fires a spurious edge on the very next tick.
+            self.prev_grab = raw_grab;
+            self.prev_throw = raw_throw;
+            self.prev_execute = raw_exec;
+            return None;
+        }
+
+        let grab_edge = raw_grab && !self.prev_grab;
+        let throw_edge = raw_throw && !self.prev_throw;
+        let exec_edge = raw_exec && !self.prev_execute;
+
+        self.prev_grab = raw_grab;
+        self.prev_throw = raw_throw;
+        self.prev_execute = raw_exec;
+
+        if self.has_triggered && now_ms.saturating_sub(self.last_trigger_ms) < CONTROLLER_DEBOUNCE_MS
+        {
+            return None;
+        }
+
+        let action = if grab_edge {
+            Some(ControllerAction::GrabOrRelease)
+        } else if throw_edge {
+            Some(ControllerAction::Throw)
+        } else if exec_edge {
+            Some(ControllerAction::Execute)
+        } else {
+            None
+        };
+
+        if action.is_some() {
+            self.has_triggered = true;
+            self.last_trigger_ms = now_ms;
+        }
+        action
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostageConfig {
+    human_shield_absorption: bool,
+    protect_partner: bool,
+    grab_range_idx: usize,
+    throw_power: ThrowPower,
+    controller_preset: ControllerPreset,
+}
+
+impl Default for HostageConfig {
+    fn default() -> Self {
+        Self {
+            human_shield_absorption: true,
+            protect_partner: true,
+            grab_range_idx: DEFAULT_GRAB_RANGE_IDX,
+            throw_power: ThrowPower::Normal,
+            controller_preset: ControllerPreset::LbFace,
+        }
+    }
+}
+
+impl HostageConfig {
+    fn grab_range_m(self) -> f32 {
+        GRAB_RANGE_PRESETS[self.grab_range_idx.min(GRAB_RANGE_PRESETS.len() - 1)]
+    }
+
+    fn grab_range_label(self) -> &'static str {
+        GRAB_RANGE_LABELS[self.grab_range_idx.min(GRAB_RANGE_LABELS.len() - 1)]
+    }
+
+    fn cycle_grab_range(&mut self) {
+        self.grab_range_idx = (self.grab_range_idx + 1) % GRAB_RANGE_PRESETS.len();
+    }
+}
+
+/// Computes the target world-space anchor position for the held hostage relative to the player.
+///
+/// Uses GTA VI's heading convention (`0 = +Y` North, counter-clockwise via `viper_rt::math::basis`).
+/// `forward_offset_m` places the hostage in front of the player (`~0.68m`), `lateral_offset_m`
+/// shifts them left/right (e.g. `-0.14m` left while aiming over their right shoulder), and
+/// `z_offset_m` adjusts height slightly when crouched/aiming.
+fn compute_hostage_anchor(
+    player_pos: Vec3,
+    heading_rad: f32,
+    forward_offset_m: f32,
+    lateral_offset_m: f32,
+    z_offset_m: f32,
+) -> Vec3 {
+    let [right, fwd, _] = math::basis(heading_rad);
+    Vec3::new(
+        player_pos.x + fwd.x * forward_offset_m + right.x * lateral_offset_m,
+        player_pos.y + fwd.y * forward_offset_m + right.y * lateral_offset_m,
+        player_pos.z + z_offset_m,
+    )
+}
+
+/// Smoothly interpolates `current` toward `target` by `alpha` (`0..=1`), snapping directly
+/// if the separation exceeds `snap_dist` (e.g., teleport or obstacle catch-up).
+fn lerp_anchor(current: Vec3, target: Vec3, alpha: f32, snap_dist: f32) -> Vec3 {
+    if !current.is_finite() || !target.is_finite() {
+        return target;
+    }
+    let dist = current.distance(target);
+    if dist >= snap_dist || dist <= 0.005 {
+        return target;
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    Vec3::new(
+        current.x + (target.x - current.x) * t,
+        current.y + (target.y - current.y) * t,
+        current.z + (target.z - current.z) * t,
+    )
+}
+
+/// Evaluates whether a candidate ped is eligible to be grabbed as a hostage.
+fn is_ped_eligible_for_grab(
+    is_player: bool,
+    is_alive: bool,
+    is_human: bool,
+    in_vehicle: bool,
+    is_partner: bool,
+    protect_partner: bool,
+    distance_m: f32,
+    max_range_m: f32,
+) -> bool {
+    if is_player || !is_alive || !is_human || in_vehicle {
+        return false;
+    }
+    if protect_partner && is_partner {
+        return false;
+    }
+    distance_m.is_finite() && max_range_m.is_finite() && distance_m >= 0.0 && distance_m <= max_range_m
+}
+
+/// Result of human-shield damage absorption when the player takes damage while holding a hostage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShieldDamageTransfer {
+    /// Health to restore back to the player (the absorbed portion).
+    restore_player_hp: f32,
+    /// Damage to apply onto the hostage ped.
+    hostage_damage: i32,
+}
+
+/// Computes how much incoming player damage (`player_hp_drop > 0`) is absorbed by the human shield
+/// and transferred to the hostage.
+fn compute_shield_damage_transfer(
+    player_hp_drop: f32,
+    shield_enabled: bool,
+    hostage_alive: bool,
+) -> Option<ShieldDamageTransfer> {
+    if !shield_enabled || !hostage_alive || !player_hp_drop.is_finite() || player_hp_drop < 1.0 {
+        return None;
+    }
+    let restore = (player_hp_drop * SHIELD_ABSORB_FRACTION).max(0.0);
+    let raw_transfer = restore * SHIELD_TRANSFER_FRACTION;
+    let hostage_damage = (raw_transfer + 0.5) as i32;
+    if hostage_damage <= 0 && restore <= 0.0 {
+        return None;
+    }
+    Some(ShieldDamageTransfer {
+        restore_player_hp: restore,
+        hostage_damage: hostage_damage.max(1),
+    })
+}
+
+/// Computes the world-space launch velocity for throwing/shoving the hostage forward along
+/// `look_dir` (camera or player facing vector) combined with a fraction of `player_vel`.
+fn compute_throw_velocity(look_dir: Vec3, player_vel: Vec3, power: ThrowPower) -> Vec3 {
+    let (horiz_speed, up_speed, _) = power.params();
+    let dx = if look_dir.x.is_finite() { look_dir.x } else { 0.0 };
+    let dy = if look_dir.y.is_finite() { look_dir.y } else { 1.0 };
+    let horiz_len_sq = dx * dx + dy * dy;
+    let (nx, ny) = if horiz_len_sq > 1e-6 {
+        let len = f32_sqrt_approx(horiz_len_sq);
+        (dx / len, dy / len)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let pvx = if player_vel.x.is_finite() { player_vel.x * 0.45 } else { 0.0 };
+    let pvy = if player_vel.y.is_finite() { player_vel.y * 0.45 } else { 0.0 };
+
+    let vx = (nx * horiz_speed + pvx).clamp(-45.0, 45.0);
+    let vy = (ny * horiz_speed + pvy).clamp(-45.0, 45.0);
+    let vz = up_speed.clamp(0.5, 15.0);
+    Vec3::new(vx, vy, vz)
+}
+
+/// `no_std`-compatible positive square root via Newton-Raphson (accurate to `f32` precision).
+fn f32_sqrt_approx(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut g = if x >= 1.0 { x * 0.5 } else { 1.0 };
+    let mut i = 0;
+    while i < 8 {
+        g = 0.5 * (g + x / g);
+        i += 1;
+    }
+    g
+}
+
+/// Hostage lifecycle state machine (`Idle -> Holding -> Thrown / Executed / Released -> Idle`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostagePhase {
+    Idle,
+    Holding {
+        hostage_addr: usize,
+        hostage_slot: u32,
+        grabbed_ms: u64,
+    },
+    Thrown {
+        ended_ms: u64,
+    },
+    Executed {
+        ended_ms: u64,
+    },
+    Released {
+        ended_ms: u64,
+    },
+}
+
+impl Default for HostagePhase {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostageStateMachine {
+    phase: HostagePhase,
+}
+
+impl HostageStateMachine {
+    #[cfg(test)]
+    fn phase(&self) -> HostagePhase {
+        self.phase
+    }
+
+    fn is_holding(&self) -> bool {
+        matches!(self.phase, HostagePhase::Holding { .. })
+    }
+
+    fn held_target(&self) -> Option<(usize, u32, u64)> {
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                grabbed_ms,
+            } => Some((hostage_addr, hostage_slot, grabbed_ms)),
+            _ => None,
+        }
+    }
+
+    fn status_label(&self) -> &'static str {
+        match self.phase {
+            HostagePhase::Holding { .. } => "Holding Hostage",
+            HostagePhase::Idle
+            | HostagePhase::Thrown { .. }
+            | HostagePhase::Executed { .. }
+            | HostagePhase::Released { .. } => "Ready",
+        }
+    }
+
+    /// Advances post-action cooldown phases back to `Idle`.
+    fn tick(&mut self, now_ms: u64) -> HostagePhase {
+        match self.phase {
+            HostagePhase::Thrown { ended_ms }
+            | HostagePhase::Executed { ended_ms }
+            | HostagePhase::Released { ended_ms } => {
+                if now_ms.saturating_sub(ended_ms) >= POST_ACTION_COOLDOWN_MS {
+                    self.phase = HostagePhase::Idle;
+                }
+            }
+            HostagePhase::Idle | HostagePhase::Holding { .. } => {}
+        }
+        self.phase
+    }
+
+    /// Attempts to transition `Idle -> Holding`. Returns `false` if already holding or on cooldown.
+    fn grab(&mut self, hostage_addr: usize, hostage_slot: u32, now_ms: u64) -> bool {
+        self.tick(now_ms);
+        if self.phase != HostagePhase::Idle || hostage_addr == 0 {
+            return false;
+        }
+        self.phase = HostagePhase::Holding {
+            hostage_addr,
+            hostage_slot,
+            grabbed_ms: now_ms,
+        };
+        true
+    }
+
+    /// Transitions `Holding -> Thrown`. Returns the previously held `(addr, slot)` if active.
+    fn throw(&mut self, now_ms: u64) -> Option<(usize, u32)> {
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            } => {
+                self.phase = HostagePhase::Thrown { ended_ms: now_ms };
+                Some((hostage_addr, hostage_slot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Transitions `Holding -> Executed`. Returns the previously held `(addr, slot)` if active.
+    fn execute(&mut self, now_ms: u64) -> Option<(usize, u32)> {
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            } => {
+                self.phase = HostagePhase::Executed { ended_ms: now_ms };
+                Some((hostage_addr, hostage_slot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Transitions `Holding -> Released`. Returns the previously held `(addr, slot)` if active.
+    fn release(&mut self, now_ms: u64) -> Option<(usize, u32)> {
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            } => {
+                self.phase = HostagePhase::Released { ended_ms: now_ms };
+                Some((hostage_addr, hostage_slot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Immediately resets to `Idle` (used on `on_unload`).
+    fn force_reset(&mut self) {
+        self.phase = HostagePhase::Idle;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VIper Launcher Key Bindings TOML seeding (`mods/viper_hostage_shield.toml`)
+// ---------------------------------------------------------------------------
+
+/// Seeds missing `[keys]` entries (`grab_hostage = "Alt+H"`, `throw_hostage = "Alt+J"`,
+/// `execute_hostage = "Alt+X"`) into `mods/viper_hostage_shield.toml`.
+/// Never overwrites existing user bindings or `[mod]` settings.
+fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
+    let (mut cfg, _) = Config::parse(existing);
+    let mut changed = false;
+    if cfg.get("keys.grab_hostage").is_none() {
+        cfg.set("keys.grab_hostage", DEFAULT_KEY_GRAB);
+        changed = true;
+    }
+    if cfg.get("keys.throw_hostage").is_none() {
+        cfg.set("keys.throw_hostage", DEFAULT_KEY_THROW);
+        changed = true;
+    }
+    if cfg.get("keys.execute_hostage").is_none() {
+        cfg.set("keys.execute_hostage", DEFAULT_KEY_EXECUTE);
+        changed = true;
+    }
+    changed.then(|| cfg.to_toml())
+}
+
+#[cfg(not(test))]
+fn parent_wide_dir(dir: &[u16]) -> Option<Vec<u16>> {
+    let mut len = dir.len();
+    while len > 0 && (dir[len - 1] == b'\\' as u16 || dir[len - 1] == b'/' as u16) {
+        len -= 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let cut = dir[..len]
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)?;
+    Some(dir[..=cut].to_vec())
+}
+
+#[cfg(not(test))]
+fn seed_keybindings_in_dir(base_dir: &[u16]) {
+    if base_dir.is_empty() {
+        return;
+    }
+    let mods_dir = sys::WidePath::join(&[base_dir], "mods");
+    if sys::file_attributes(&mods_dir).is_none() {
+        return;
+    }
+    let toml_path = sys::WidePath::join(&[base_dir], "mods\\viper_hostage_shield.toml");
+    let existing = sys::read_file(&toml_path, 64 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    if let Some(updated) = seed_missing_keybindings_toml(&existing) {
+        let _ = sys::write_file_atomic(&toml_path, updated.as_bytes());
+    }
+}
+
+#[cfg(not(test))]
+fn ensure_launcher_keybindings_seeded() {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return;
+    }
+    seed_keybindings_in_dir(&dir);
+    if let Some(parent) = parent_wide_dir(&dir) {
+        let parent_dll = sys::WidePath::join(&[&parent], "mods\\viper_hostage_shield.dll");
+        if sys::file_attributes(&parent_dll).is_some() {
+            seed_keybindings_in_dir(&parent);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verified GTA VI 1.0.2.1 native wrappers
+// ---------------------------------------------------------------------------
+
+struct Natives {
+    resolved: bool,
+    shoot_ignore: Option<usize>,
+    shoot_basic: Option<usize>,
+}
+
+impl Natives {
+    const fn new() -> Self {
+        Self {
+            resolved: false,
+            shoot_ignore: None,
+            shoot_basic: None,
+        }
+    }
+
+    fn ensure(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        // SAFETY: runs inside VIper's game hook on a verified patched image.
+        let idx = unsafe { raw::index_running_game() };
+        let find = |h: u64| {
+            idx.binary_search_by_key(&h, |e| e.0)
+                .ok()
+                .map(|i| game_addr(idx[i].1))
+        };
+        self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
+        self.shoot_basic = find(HASH_SHOOT_BASIC);
+        viper::log!(
+            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={}",
+            self.shoot_ignore.is_some(),
+            self.shoot_basic.is_some()
+        );
+    }
+
+    fn shoot_bullet(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        damage: i32,
+        weapon_hash: u32,
+        owner: Handle,
+    ) -> bool {
+        self.ensure();
+        if let Some(handler) = self.shoot_ignore {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY (16 slots, 0 ret)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false)
+                .handle(owner)
+                .handle(Handle::NONE);
+            // SAFETY: handler resolved by hash; 16-slot layout matches verified GTA VI 1.0.2.1 natives.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        if let Some(handler) = self.shoot_basic {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS (12 slots, 0 ret)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false);
+            // SAFETY: handler resolved by hash; 12-slot layout matches verified GTA VI 1.0.2.1 natives.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        false
+    }
+}
+
+fn is_ped_human(g: &Game<'_>, ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.handle() else { return false };
+    let mut a = Args::new();
+    a.handle(h);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `IS_PED_HUMAN` `(Handle) -> bool`.
+    unsafe { g.call_by_hash(NATIVE_IS_PED_HUMAN, &a, 1) }
+        .map(|r| r.bool())
+        .unwrap_or(true)
+}
+
+fn ped_relationship_to(g: &Game<'_>, ped: &Ped<'_>, other: &Ped<'_>) -> Option<u32> {
+    let h1 = ped.handle().ok()?;
+    let h2 = other.handle().ok()?;
+    let mut a = Args::new();
+    a.handle(h1).handle(h2);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `GET_RELATIONSHIP_BETWEEN_PEDS` `(Handle, Handle) -> u32`.
+    unsafe { g.call_by_hash(NATIVE_GET_RELATIONSHIP_BETWEEN_PEDS, &a, 1) }.map(|r| r.u32())
+}
+
+fn secondary_partner_addr(g: &Game<'_>, my_addr: usize) -> Option<usize> {
+    // SAFETY: Verified GTA VI 1.0.2.1 native returning secondary protagonist ped handle.
+    let res = unsafe { g.call_by_hash(NATIVE_VI_GET_SECONDARY_PLAYER_PED, &Args::new(), 2) }?;
+    let ent = g.entity_from_handle(res.handle()).ok()?;
+    let ped = ent.as_ped()?;
+    let addr = ped.entity().address();
+    (addr != 0 && addr != my_addr && ped.is_alive()).then_some(addr)
+}
+
+fn is_protagonist_model(m: Model) -> bool {
+    m == JASON_MODEL || m == LUCIA_MODEL
+}
+
+// ---------------------------------------------------------------------------
+// Direct RAGE9 crSkeleton hands-up terrified hostage posing & right-hand bone pos
+// ---------------------------------------------------------------------------
+
+fn frac01(x: f32) -> f32 {
+    let clamped = if x < 0.0 { 0.0 } else { x };
+    clamped - (clamped as i32 as f32)
+}
+
+fn smooth_pulse(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    let s = 4.0 * c * (1.0 - c);
+    s * s * (3.0 - 2.0 * s)
+}
+
+fn add_bone_euler(
+    view: &mut SkeletonBufferView,
+    skel: usize,
+    bone_id: u32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32,
+) -> Option<usize> {
+    let idx = native_mesh::skeleton_bone_index(skel, bone_id)?;
+    if idx < 0 {
+        return None;
+    }
+    let bone_idx = idx as usize;
+    let slot = view.bone_to_slot(bone_idx)?;
+    let mut local = view.read_local(slot)?;
+    let delta = quat_from_euler(pitch, yaw, roll);
+    local.rot = quat_normalize(quat_mul(local.rot, delta));
+    if view.write_local(slot, local) {
+        Some(bone_idx)
+    } else {
+        None
+    }
+}
+
+/// Reads the world-space position of a bone on `ped` (e.g. `SKEL_R_HAND` or `SKEL_HEAD`).
+fn bone_world_pos(ped: &Ped<'_>, bone_id: u32) -> Option<Vec3> {
+    let skel = native_mesh::ped_skeleton(ped);
+    if skel == 0 {
+        return None;
+    }
+    let idx = native_mesh::skeleton_bone_index(skel, bone_id)?;
+    if idx < 0 {
+        return None;
+    }
+    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(ped)`.
+    let view = unsafe { SkeletonBufferView::from_skeleton(skel)? };
+    let obj = view.read_object(view.bone_to_slot(idx as usize)?)?;
+    if !obj.trans[0].is_finite() || !obj.trans[1].is_finite() || !obj.trans[2].is_finite() {
+        return None;
+    }
+    let ped_pos = ped.position().ok()?;
+    let [right, fwd, up] = ped.basis().ok()?;
+    Some(ped_pos + right * obj.trans[0] + fwd * obj.trans[1] + up * obj.trans[2])
+}
+
+/// Applies a terrified hands-up procedural `crSkeleton` posture to the held hostage:
+/// upper arms raised, forearms bent up, slight fearful hunch, and subtle nervous head tremble.
+fn apply_hostage_terrified_pose(ped: &Ped<'_>, elapsed_s: f32) {
+    let skel = native_mesh::ped_skeleton(ped);
+    if skel == 0 {
+        return;
+    }
+    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(ped)`.
+    let Some(mut view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
+        return;
+    };
+
+    // Smooth blend-in over the first 0.22s after grabbing.
+    let blend = (elapsed_s / 0.22).clamp(0.0, 1.0);
+    // Subtle nervous shiver oscillation without libm.
+    let shiver_phase = frac01(elapsed_s * 4.5);
+    let shiver = (smooth_pulse(shiver_phase) - 0.5) * 0.08 * blend;
+
+    let mut dirty = Vec::with_capacity(10);
+    // Slight fearful hunch in upper spine.
+    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_SPINE2, 0.14 * blend, 0.0, 0.0) {
+        dirty.push(i);
+    }
+    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_SPINE3, 0.12 * blend, 0.0, shiver * 0.5) {
+        dirty.push(i);
+    }
+    // Head tilted slightly down & trembling nervously.
+    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_HEAD, 0.16 * blend, shiver * 1.4, -0.06 * blend) {
+        dirty.push(i);
+    }
+    // Left arm raised in hands-up surrender.
+    if let Some(i) = add_bone_euler(
+        &mut view,
+        skel,
+        skel_bones::SKEL_L_UPPER_ARM,
+        0.95 * blend,
+        0.25 * blend,
+        -0.55 * blend,
+    ) {
+        dirty.push(i);
+    }
+    if let Some(i) = add_bone_euler(
+        &mut view,
+        skel,
+        skel_bones::SKEL_L_FOREARM,
+        0.75 * blend,
+        -0.25 * blend,
+        0.15 * blend,
+    ) {
+        dirty.push(i);
+    }
+    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_L_HAND, -0.15 * blend, 0.0, 0.10 * blend) {
+        dirty.push(i);
+    }
+    // Right arm raised in hands-up surrender.
+    if let Some(i) = add_bone_euler(
+        &mut view,
+        skel,
+        skel_bones::SKEL_R_UPPER_ARM,
+        0.95 * blend,
+        -0.25 * blend,
+        0.55 * blend,
+    ) {
+        dirty.push(i);
+    }
+    if let Some(i) = add_bone_euler(
+        &mut view,
+        skel,
+        skel_bones::SKEL_R_FOREARM,
+        0.75 * blend,
+        0.25 * blend,
+        -0.15 * blend,
+    ) {
+        dirty.push(i);
+    }
+    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_R_HAND, -0.15 * blend, 0.0, -0.10 * blend) {
+        dirty.push(i);
+    }
+
+    if !dirty.is_empty() {
+        view.propagate_bones(&dirty);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mod runtime state & persistence (`g.store()`)
+// ---------------------------------------------------------------------------
+
+struct SavedHostageOverrides {
+    hostage_can_ragdoll: bool,
+    player_bullet_mult: Option<f32>,
+}
+
+struct ModState {
+    config: HostageConfig,
+    sm: HostageStateMachine,
+    pad_poll: ControllerPollState,
+    chord_suppress_until_ms: u64,
+    natives: Natives,
+    tick_task: Option<TaskId>,
+    saved_overrides: Option<SavedHostageOverrides>,
+    facial: FacialController,
+    last_player_hp: Option<f32>,
+    last_task_refresh_ms: u64,
+    last_hesitation_scan_ms: u64,
+    hesitated_peds: BTreeMap<(usize, u32), u64>,
+}
+
+impl ModState {
+    fn new() -> Self {
+        let mut facial = FacialController::new();
+        facial.enabled = true;
+        facial.set_preset(FacialPreset::Surprised);
+        Self {
+            config: HostageConfig::default(),
+            sm: HostageStateMachine::default(),
+            pad_poll: ControllerPollState::default(),
+            chord_suppress_until_ms: 0,
+            natives: Natives::new(),
+            tick_task: None,
+            saved_overrides: None,
+            facial,
+            last_player_hp: None,
+            last_task_refresh_ms: 0,
+            last_hesitation_scan_ms: 0,
+            hesitated_peds: BTreeMap::new(),
+        }
+    }
+
+    fn load_store(&mut self, g: &Game<'_>) {
+        let store = g.store();
+        if let Some(v) = store.get_bool(KEY_SHIELD_ABSORB) {
+            self.config.human_shield_absorption = v;
+        }
+        if let Some(v) = store.get_bool(KEY_PROTECT_PARTNER) {
+            self.config.protect_partner = v;
+        }
+        if let Some(v) = store.get_i64(KEY_GRAB_RANGE_IDX) {
+            if v >= 0 && (v as usize) < GRAB_RANGE_PRESETS.len() {
+                self.config.grab_range_idx = v as usize;
+            }
+        }
+        if let Some(v) = store.get_i64(KEY_THROW_POWER) {
+            self.config.throw_power = ThrowPower::from_u64(v.max(0) as u64);
+        }
+        if let Some(v) = store.get_i64(KEY_CONTROLLER_PRESET) {
+            self.config.controller_preset = ControllerPreset::from_u64(v.max(0) as u64);
+        }
+    }
+
+    fn save_store(&self, g: &Game<'_>) {
+        let store = g.store();
+        let _ = store.set(KEY_SHIELD_ABSORB, self.config.human_shield_absorption);
+        let _ = store.set(KEY_PROTECT_PARTNER, self.config.protect_partner);
+        let _ = store.set(KEY_GRAB_RANGE_IDX, self.config.grab_range_idx as i64);
+        let _ = store.set(KEY_THROW_POWER, self.config.throw_power.to_u64());
+        let _ = store.set(KEY_CONTROLLER_PRESET, self.config.controller_preset.to_u64());
+        let _ = store.save();
+    }
+}
+
+type SharedState = Rc<RefCell<ModState>>;
+
+// ---------------------------------------------------------------------------
+// Ped lookup & player safety helpers
+// ---------------------------------------------------------------------------
+
+fn find_live_ped<'g>(g: &'g Game<'g>, addr: usize, slot: u32) -> Option<Ped<'g>> {
+    if addr == 0 {
+        return None;
+    }
+    for ped in g.peds() {
+        if ped.entity().address() == addr && ped.entity().slot() == slot && ped.is_alive() {
+            return Some(ped);
+        }
+    }
+    None
+}
+
+fn is_player_in_water(g: &Game<'_>, pos: Vec3) -> bool {
+    g.water_height(pos)
+        .ok()
+        .flatten()
+        .is_some_and(|wz| pos.z <= wz + WATER_SURFACE_MARGIN_M)
+}
+
+fn is_player_able_to_hold(g: &Game<'_>, me: &Ped<'_>) -> bool {
+    if g.cutscene_active() {
+        return false;
+    }
+    if !me.is_alive() || me.death_state().unwrap_or(DeathState::Alive) != DeathState::Alive {
+        return false;
+    }
+    if me.vehicle().ok().flatten().is_some() {
+        return false;
+    }
+    let Ok(pos) = me.position() else {
+        return false;
+    };
+    if is_player_in_water(g, pos) {
+        return false;
+    }
+    // Guard against sudden fall / ragdoll tumble.
+    if let Ok(vel) = me.velocity() {
+        if vel.z < PLAYER_RAGDOLL_FALL_VEL_Z {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_closest_grabbable_ped<'g>(
+    g: &'g Game<'g>,
+    me: &Ped<'g>,
+    max_range_m: f32,
+    protect_partner: bool,
+) -> Option<Ped<'g>> {
+    let my_addr = me.entity().address();
+    let my_pos = me.position().ok()?;
+    let partner_addr = secondary_partner_addr(g, my_addr);
+    let nearby = g.nearby_peds(max_range_m + 0.5).ok()?;
+
+    let mut best: Option<(f32, Ped<'g>)> = None;
+    for ped in nearby {
+        let addr = ped.entity().address();
+        let is_player = addr == my_addr;
+        let is_alive = ped.is_alive()
+            && ped.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive;
+        let in_vehicle = ped.vehicle().ok().flatten().is_some();
+        let is_partner = partner_addr.is_some_and(|pa| pa == addr)
+            || ped.model().ok().is_some_and(is_protagonist_model);
+        let dist = ped
+            .position()
+            .map(|p| my_pos.distance(p))
+            .unwrap_or(f32::MAX);
+
+        if !is_ped_eligible_for_grab(
+            is_player,
+            is_alive,
+            true, // check native IS_PED_HUMAN only on distance-passing candidates
+            in_vehicle,
+            is_partner,
+            protect_partner,
+            dist,
+            max_range_m,
+        ) {
+            continue;
+        }
+        if !is_ped_human(g, &ped) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+            best = Some((dist, ped));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+// ---------------------------------------------------------------------------
+// Override management & hostage actions (Grab, Release, Throw, Execute)
+// ---------------------------------------------------------------------------
+
+fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
+    if let Some(saved) = st.saved_overrides.take() {
+        if let Some(h) = hostage {
+            let _ = h.set_can_ragdoll(saved.hostage_can_ragdoll);
+        }
+        if let Some(orig_mult) = saved.player_bullet_mult {
+            if let Ok(me) = g.player() {
+                let _ = me.set_damage_multiplier(DamageType::BULLET, orig_mult);
+            }
+        }
+    }
+    st.last_player_hp = None;
+    st.hesitated_peds.clear();
+}
+
+fn sync_shield_multiplier(me: &Ped<'_>, st: &mut ModState) {
+    let want_shield = st.sm.is_holding() && st.config.human_shield_absorption;
+    if let Some(saved) = st.saved_overrides.as_mut() {
+        if want_shield && saved.player_bullet_mult.is_none() {
+            let orig = me.damage_multiplier(DamageType::BULLET).unwrap_or(1.0);
+            saved.player_bullet_mult = Some(orig);
+            let _ = me.set_damage_multiplier(DamageType::BULLET, orig * SHIELD_PLAYER_BULLET_MULT);
+        } else if !want_shield {
+            if let Some(orig) = saved.player_bullet_mult.take() {
+                let _ = me.set_damage_multiplier(DamageType::BULLET, orig);
+            }
+        }
+    }
+}
+
+fn release_hostage_internal(
+    g: &Game<'_>,
+    state: &SharedState,
+    flee_in_panic: bool,
+    notify_msg: Option<&str>,
+) {
+    let now = g.now_ms();
+    let held = {
+        let mut st = state.borrow_mut();
+        st.sm.release(now)
+    };
+    let hostage = held.and_then(|(addr, slot)| find_live_ped(g, addr, slot));
+    {
+        let mut st = state.borrow_mut();
+        restore_overrides(g, &mut st, hostage.as_ref());
+    }
+    if let Some(h) = hostage {
+        let _ = h.clear_tasks();
+        if flee_in_panic {
+            if let Ok(me) = g.player() {
+                let _ = h.flee_from(&me.entity());
+            } else if let Ok(pos) = h.position() {
+                let _ = h.flee_from_point(pos);
+            }
+        }
+    }
+    if let Some(msg) = notify_msg {
+        let _ = g.notify(msg);
+    }
+}
+
+fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
+    let is_holding = state.borrow().sm.is_holding();
+    if is_holding {
+        release_hostage_internal(g, state, true, Some("Hostage released."));
+        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
+        viper::log!("hostage-shield v{MOD_VERSION}: released hostage");
+        return Ok(());
+    }
+
+    let me = g.player()?;
+    if !is_player_able_to_hold(g, &me) {
+        let _ = g.notify("Hostage Shield: must be alive and on foot.");
+        return Ok(());
+    }
+
+    let (range_m, protect_partner, shield_absorb) = {
+        let st = state.borrow();
+        (
+            st.config.grab_range_m(),
+            st.config.protect_partner,
+            st.config.human_shield_absorption,
+        )
+    };
+
+    let Some(target) = find_closest_grabbable_ped(g, &me, range_m, protect_partner) else {
+        let _ = g.notify(&format!("Hostage Shield: no human ped within {:.1}m.", range_m));
+        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+        return Ok(());
+    };
+
+    let now = g.now_ms();
+    let addr = target.entity().address();
+    let slot = target.entity().slot();
+    let hostage_can_ragdoll = target.can_ragdoll().unwrap_or(true);
+    let player_bullet_mult = if shield_absorb {
+        let orig = me.damage_multiplier(DamageType::BULLET).unwrap_or(1.0);
+        let _ = me.set_damage_multiplier(DamageType::BULLET, orig * SHIELD_PLAYER_BULLET_MULT);
+        Some(orig)
+    } else {
+        None
+    };
+
+    {
+        let mut st = state.borrow_mut();
+        if !st.sm.grab(addr, slot, now) {
+            if let Some(orig) = player_bullet_mult {
+                let _ = me.set_damage_multiplier(DamageType::BULLET, orig);
+            }
+            return Ok(());
+        }
+        st.saved_overrides = Some(SavedHostageOverrides {
+            hostage_can_ragdoll,
+            player_bullet_mult,
+        });
+        st.last_player_hp = me.entity().health().ok().map(|(hp, _)| hp);
+        st.last_task_refresh_ms = now;
+        st.last_hesitation_scan_ms = 0;
+        st.hesitated_peds.clear();
+        st.facial.enabled = true;
+        st.facial.set_preset(FacialPreset::Surprised);
+    }
+
+    // Lock hostage cleanly in front of the player, disarm/pacify their tasks.
+    let _ = target.set_can_ragdoll(false);
+    let _ = target.clear_tasks();
+    let _ = target.stand_still(Some(600));
+    if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+        let anchor = compute_hostage_anchor(my_pos, my_heading, HOSTAGE_FORWARD_OFFSET_M, 0.0, 0.0);
+        let _ = target.entity().set_position(anchor);
+        let _ = target.entity().set_heading(my_heading);
+    }
+
+    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
+    let preset = state.borrow().config.controller_preset;
+    let msg = match preset {
+        ControllerPreset::LbFace => {
+            "Holding hostage! Throw: Alt+J / L1+O/B | Execute: Alt+X / L1+Sq/X | Release: Alt+H / L1+Tri/Y"
+        }
+        ControllerPreset::Dpad => {
+            "Holding hostage! Throw: Alt+J / D-Left | Execute: Alt+X / D-Down | Release: Alt+H / D-Right"
+        }
+        ControllerPreset::Off => "Holding hostage! Alt+J: Throw | Alt+X: Execute | Alt+H: Release",
+    };
+    let _ = g.notify(msg);
+    viper::log!("hostage-shield v{MOD_VERSION}: grabbed hostage addr={addr:#x}");
+
+    ensure_tick_loop(g, state);
+    Ok(())
+}
+
+fn action_throw_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
+    let now = g.now_ms();
+    let (held, power) = {
+        let mut st = state.borrow_mut();
+        (st.sm.throw(now), st.config.throw_power)
+    };
+    let Some((addr, slot)) = held else {
+        let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+        return Ok(());
+    };
+
+    let hostage = find_live_ped(g, addr, slot);
+    {
+        let mut st = state.borrow_mut();
+        restore_overrides(g, &mut st, hostage.as_ref());
+    }
+
+    if let Some(h) = hostage {
+        let me = g.player()?;
+        let cam = g.gameplay_camera();
+        let look_dir = camera::direction(cam.rotation);
+        let player_vel = me.velocity().unwrap_or(Vec3::ZERO);
+        let throw_vel = compute_throw_velocity(look_dir, player_vel, power);
+        let (_, _, impulse_mag) = power.params();
+
+        // Ensure ragdoll is allowed and nudge slightly forward so physics doesn't snag on player capsule.
+        let _ = h.set_can_ragdoll(true);
+        let _ = h.clear_tasks();
+        if let Ok(h_pos) = h.position() {
+            let nudge_dir = Vec3::new(throw_vel.x, throw_vel.y, 0.0);
+            let nlen = f32_sqrt_approx(nudge_dir.x * nudge_dir.x + nudge_dir.y * nudge_dir.y);
+            if nlen > 0.01 {
+                let nudged = Vec3::new(
+                    h_pos.x + (nudge_dir.x / nlen) * 0.28,
+                    h_pos.y + (nudge_dir.y / nlen) * 0.28,
+                    h_pos.z + 0.06,
+                );
+                let _ = h.entity().set_position(nudged);
+            }
+        }
+
+        let _ = h.entity().activate_physics();
+        let _ = h.entity().set_velocity(throw_vel);
+        let impulse = Vec3::new(
+            (throw_vel.x / 11.5) * impulse_mag,
+            (throw_vel.y / 11.5) * impulse_mag,
+            impulse_mag * 0.28,
+        );
+        let _ = h
+            .entity()
+            .apply_force(Force::Impulse, impulse, Vec3::new(0.0, 0.0, 0.35), false);
+
+        // Minor non-lethal stumble shove so the game's hit-reaction triggers if they have plenty of HP.
+        if h.health().unwrap_or(0) > 25 {
+            let _ = h.damage(5);
+        }
+        let _ = h.flee_from(&me.entity());
+    }
+
+    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
+    let _ = g.notify(&format!("Hostage thrown ({})!", power.label()));
+    viper::log!("hostage-shield v{MOD_VERSION}: threw hostage ({})", power.label());
+    Ok(())
+}
+
+fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
+    let now = g.now_ms();
+    let held = {
+        let mut st = state.borrow_mut();
+        st.sm.execute(now)
+    };
+    let Some((addr, slot)) = held else {
+        let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+        return Ok(());
+    };
+
+    let hostage = find_live_ped(g, addr, slot);
+    {
+        let mut st = state.borrow_mut();
+        restore_overrides(g, &mut st, hostage.as_ref());
+    }
+
+    if let Some(h) = hostage {
+        let me = g.player()?;
+        let _ = h.set_can_ragdoll(true);
+        let _ = h.clear_tasks();
+
+        // Point-blank shot from player's right hand into hostage's head/upper torso.
+        let weapon_hash = me
+            .weapon_in_hand()
+            .ok()
+            .flatten()
+            .map(|w| w.hash())
+            .unwrap_or(FALLBACK_PISTOL_HASH);
+
+        let target_pos = bone_world_pos(&h, skel_bones::SKEL_HEAD)
+            .or_else(|| h.position().ok().map(|p| Vec3::new(p.x, p.y, p.z + 0.55)))
+            .unwrap_or(Vec3::ZERO);
+
+        let muzzle_pos = bone_world_pos(&me, skel_bones::SKEL_R_HAND)
+            .or_else(|| {
+                me.position()
+                    .ok()
+                    .map(|p| Vec3::new(p.x, p.y, p.z + 0.50))
+            })
+            .unwrap_or(target_pos);
+
+        let fired = if let Ok(owner) = me.handle() {
+            state
+                .borrow_mut()
+                .natives
+                .shoot_bullet(muzzle_pos, target_pos, 500, weapon_hash, owner)
+        } else {
+            false
+        };
+
+        // Ensure lethal execution even if bullet hit detection was blocked by close capsule overlap.
+        if !fired || h.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive {
+            let _ = h.kill();
+        }
+    }
+
+    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+    let _ = g.notify("Hostage executed.");
+    viper::log!("hostage-shield v{MOD_VERSION}: executed hostage");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Controller Polling (PS5 DualSense + Xbox XInput + GTA VI Native Controls)
+// ---------------------------------------------------------------------------
+
+fn read_native_controller_input(g: &Game<'_>) -> ControllerInput {
+    ControllerInput {
+        lb: controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
+            || controls::pressed(g, CTRL_SELECT_WEAPON)
+            || controls::pressed(g, CTRL_FRONTEND_LB),
+        face_y: controls::pressed(g, controls::ENTER) || controls::pressed(g, CTRL_FRONTEND_Y),
+        face_b: controls::pressed(g, controls::RELOAD)
+            || controls::pressed(g, CTRL_MELEE_ATTACK_LIGHT)
+            || controls::pressed(g, CTRL_MELEE_ATTACK)
+            || controls::pressed(g, CTRL_FRONTEND_CANCEL),
+        face_x: controls::pressed(g, controls::JUMP)
+            || controls::pressed(g, CTRL_MELEE_BLOCK)
+            || controls::pressed(g, CTRL_FRONTEND_X),
+        dpad_right: controls::pressed(g, controls::CONTEXT)
+            || controls::pressed(g, CTRL_FRONTEND_RIGHT),
+        dpad_left: controls::pressed(g, CTRL_DETONATE)
+            || controls::pressed(g, CTRL_FRONTEND_LEFT),
+        dpad_down: controls::pressed(g, CTRL_CHARACTER_WHEEL)
+            || controls::pressed(g, CTRL_HUD_SPECIAL)
+            || controls::pressed(g, CTRL_FRONTEND_DOWN),
+    }
+}
+
+fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool) {
+    if suppress_wheel {
+        controls::disable_with_related(g, CTRL_OPEN_WHEEL_MENU);
+        controls::disable_with_related(g, CTRL_SELECT_WEAPON);
+    }
+    controls::disable_with_related(g, controls::ENTER);
+    controls::disable_with_related(g, controls::RELOAD);
+    controls::disable_with_related(g, controls::JUMP);
+    controls::disable_with_related(g, CTRL_MELEE_ATTACK);
+    controls::disable_with_related(g, CTRL_MELEE_ATTACK_LIGHT);
+    controls::disable_with_related(g, CTRL_MELEE_BLOCK);
+}
+
+fn has_nearby_ped_candidate(g: &Game<'_>, me: &Ped<'_>, max_range_m: f32) -> bool {
+    let my_addr = me.entity().address();
+    let Ok(my_pos) = me.position() else {
+        return false;
+    };
+    let Ok(nearby) = g.nearby_peds(max_range_m + 0.5) else {
+        return false;
+    };
+    for ped in nearby {
+        let addr = ped.entity().address();
+        if addr == my_addr || !ped.is_alive() {
+            continue;
+        }
+        if ped.vehicle().ok().flatten().is_some() {
+            continue;
+        }
+        if ped
+            .position()
+            .is_ok_and(|p| my_pos.distance(p) <= max_range_m)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Result<()> {
+    let (preset, is_holding, grab_range_m, suppress_until_ms) = {
+        let st = state.borrow();
+        (
+            st.config.controller_preset,
+            st.sm.is_holding(),
+            st.config.grab_range_m(),
+            st.chord_suppress_until_ms,
+        )
+    };
+
+    if preset == ControllerPreset::Off {
+        // Keep edge state clean if user disabled controller support.
+        let mut st = state.borrow_mut();
+        st.pad_poll
+            .poll(preset, ControllerInput::default(), is_holding, false, now);
+        return Ok(());
+    }
+
+    let menu_blocking = viper::host::any_menu_blocking();
+    let pad = pad::read_game_pad(now);
+    let pad_input = ControllerInput::from_pad(&pad);
+    let native_input = read_native_controller_input(g);
+    let input = pad_input.merge(native_input);
+
+    // Suppress conflicting controls during the brief post-chord tail window.
+    if !menu_blocking && now < suppress_until_ms {
+        suppress_lb_chord_controls(g, true);
+    }
+
+    let action = {
+        let mut st = state.borrow_mut();
+        st.pad_poll
+            .poll(preset, input, is_holding, menu_blocking, now)
+    };
+
+    // For `L1/LB + Face Buttons`, suppress conflicting enter-vehicle / reload / melee / weapon-wheel
+    // controls while holding L1/LB on foot near a target or while holding a hostage so chords feel crisp.
+    if !menu_blocking && preset == ControllerPreset::LbFace && input.lb {
+        if let Ok(me) = g.player() {
+            if is_player_able_to_hold(g, &me)
+                && (is_holding || has_nearby_ped_candidate(g, &me, grab_range_m))
+            {
+                // Always suppress weapon wheel when physical pad LB is down (unaffected by native disable)
+                // or when a chord action just fired; always suppress face-button gameplay actions.
+                let suppress_wheel = pad_input.lb || action.is_some();
+                suppress_lb_chord_controls(g, suppress_wheel);
+            }
+        }
+    }
+
+    if let Some(act) = action {
+        if preset == ControllerPreset::LbFace {
+            state.borrow_mut().chord_suppress_until_ms = now.saturating_add(CHORD_SUPPRESS_TAIL_MS);
+            suppress_lb_chord_controls(g, true);
+        }
+        match act {
+            ControllerAction::GrabOrRelease => {
+                // Only attempt controller grab when on foot (avoid accidental D-Pad Right in cars).
+                if is_holding || g.player().is_ok_and(|me| is_player_able_to_hold(g, &me)) {
+                    action_grab_or_release(g, state)?;
+                }
+            }
+            ControllerAction::Throw => {
+                if is_holding {
+                    action_throw_hostage(g, state)?;
+                }
+            }
+            ControllerAction::Execute => {
+                if is_holding {
+                    action_execute_hostage(g, state)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Real-time 60Hz Hostage Hold & Controller Poll Tick Loop
+// ---------------------------------------------------------------------------
+
+fn apply_cop_hesitation(g: &Game<'_>, me: &Ped<'_>, hostage_addr: usize, st: &mut ModState, now: u64) {
+    if now.saturating_sub(st.last_hesitation_scan_ms) < COP_HESITATION_SCAN_MS {
+        return;
+    }
+    st.last_hesitation_scan_ms = now;
+
+    let my_addr = me.entity().address();
+    let Ok(nearby) = g.nearby_peds(COP_HESITATION_RADIUS_M) else {
+        return;
+    };
+
+    for ped in nearby {
+        let addr = ped.entity().address();
+        if addr == my_addr || addr == hostage_addr || !ped.is_alive() {
+            continue;
+        }
+        if ped.vehicle().ok().flatten().is_some() {
+            continue;
+        }
+        let is_fighting = ped
+            .task_of(TaskKind::FIGHT)
+            .is_ok_and(|t| t.status(g).is_active());
+        let is_hostile = is_fighting || ped_relationship_to(g, &ped, me) == Some(REL_HATE);
+        if !is_hostile {
+            continue;
+        }
+
+        let key = (addr, ped.entity().slot());
+        if let Some(&last_ms) = st.hesitated_peds.get(&key) {
+            if now.saturating_sub(last_ms) < COP_HESITATION_PER_PED_COOLDOWN_MS {
+                continue;
+            }
+        }
+        // Brief hesitation: force hostile ped to pause and face player for ~0.65s instead of spraying.
+        let _ = ped.face(&me.entity(), Some(COP_HESITATION_PAUSE_MS));
+        st.hesitated_peds.insert(key, now);
+    }
+
+    // Prune stale entries so map remains bounded.
+    st.hesitated_peds
+        .retain(|_, &mut ts| now.saturating_sub(ts) < COP_HESITATION_PER_PED_COOLDOWN_MS * 2);
+}
+
+fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
+    let now = g.now_ms();
+
+    // Poll PS5 DualSense / Xbox / native gameplay controller shortcuts every frame.
+    let _ = poll_controller_actions(g, state, now);
+
+    let held = {
+        let mut st = state.borrow_mut();
+        st.sm.tick(now);
+        st.sm.held_target()
+    };
+
+    let Some((hostage_addr, hostage_slot, grabbed_ms)) = held else {
+        return Ok(Flow::Continue);
+    };
+
+    let Ok(me) = g.player() else {
+        release_hostage_internal(g, state, false, None);
+        return Ok(Flow::Continue);
+    };
+
+    if !is_player_able_to_hold(g, &me) {
+        release_hostage_internal(g, state, true, Some("Hostage escaped!"));
+        return Ok(Flow::Continue);
+    }
+
+    let Some(hostage) = find_live_ped(g, hostage_addr, hostage_slot) else {
+        release_hostage_internal(g, state, false, Some("Hostage lost."));
+        return Ok(Flow::Continue);
+    };
+
+    if hostage.death_state().unwrap_or(DeathState::Alive) != DeathState::Alive
+        || hostage.vehicle().ok().flatten().is_some()
+    {
+        release_hostage_internal(g, state, false, Some("Hostage is down."));
+        return Ok(Flow::Continue);
+    }
+
+    // 1. Anchor hostage directly in front of player (shifting slightly left when aiming over shoulder).
+    let aiming = g.is_aiming() || controls::pressed(g, controls::AIM);
+    let my_pos = me.position()?;
+    let target_heading = if aiming {
+        g.gameplay_camera().rotation.yaw
+    } else {
+        me.heading()?
+    };
+    let lateral = if aiming {
+        HOSTAGE_AIM_LATERAL_OFFSET_M
+    } else {
+        0.0
+    };
+    let z_off = if aiming {
+        HOSTAGE_AIM_CROUCH_Z_OFFSET_M
+    } else {
+        0.0
+    };
+    let target_anchor = compute_hostage_anchor(
+        my_pos,
+        target_heading,
+        HOSTAGE_FORWARD_OFFSET_M,
+        lateral,
+        z_off,
+    );
+    let cur_pos = hostage.position().unwrap_or(target_anchor);
+    let next_pos = lerp_anchor(cur_pos, target_anchor, HOSTAGE_ANCHOR_LERP_ALPHA, HOSTAGE_SNAP_DIST_M);
+
+    let _ = hostage.entity().set_position(next_pos);
+    let _ = hostage.entity().set_heading(target_heading);
+    if let Ok(my_vel) = me.velocity() {
+        let _ = hostage.entity().set_velocity(my_vel);
+    }
+
+    // 2. Keep hostage tasks pacified (no fleeing/fighting while held).
+    let elapsed_s = now.saturating_sub(grabbed_ms) as f32 * 0.001;
+    let should_refresh_tasks = {
+        let mut st = state.borrow_mut();
+        if now.saturating_sub(st.last_task_refresh_ms) >= TASK_REFRESH_INTERVAL_MS {
+            st.last_task_refresh_ms = now;
+            true
+        } else {
+            false
+        }
+    };
+    if should_refresh_tasks {
+        let _ = hostage.clear_tasks();
+        let _ = hostage.stand_still(Some(600));
+    }
+
+    // 3. Apply terrified hands-up procedural skeleton pose + facial expression.
+    apply_hostage_terrified_pose(&hostage, elapsed_s);
+    {
+        let mut st = state.borrow_mut();
+        st.facial.pose.intensity = 0.85 + 0.15 * smooth_pulse(frac01(elapsed_s * 2.2));
+        let _ = st.facial.apply_to_ped(&hostage, elapsed_s);
+    }
+
+    // 4. Human shield damage absorption & nearby hostile hesitation.
+    let (shield_enabled, transfer) = {
+        let mut st = state.borrow_mut();
+        sync_shield_multiplier(&me, &mut st);
+        let shield_on = st.config.human_shield_absorption;
+        let cur_hp = me.entity().health().ok().map(|(hp, _)| hp);
+        let transfer = match (st.last_player_hp, cur_hp) {
+            (Some(prev), Some(now_hp)) if now_hp < prev => {
+                compute_shield_damage_transfer(prev - now_hp, shield_on, true)
+            }
+            _ => None,
+        };
+        if let Some(hp) = cur_hp {
+            st.last_player_hp = Some(hp);
+        }
+        (shield_on, transfer)
+    };
+
+    if let Some(t) = transfer {
+        if let Ok((cur_hp, max_hp)) = me.entity().health() {
+            let restored = (cur_hp + t.restore_player_hp).min(max_hp) as i32;
+            let _ = me.set_health(restored);
+            state.borrow_mut().last_player_hp = Some(restored as f32);
+        }
+        let _ = hostage.damage(t.hostage_damage);
+    }
+
+    if shield_enabled {
+        let mut st = state.borrow_mut();
+        apply_cop_hesitation(g, &me, hostage_addr, &mut st, now);
+    }
+
+    Ok(Flow::Continue)
+}
+
+fn ensure_tick_loop(g: &Game<'_>, state: &SharedState) {
+    if state.borrow().tick_task.is_some() {
+        return;
+    }
+    let st_cl = Rc::clone(state);
+    let id = g.every(TICK_INTERVAL_MS, move |g| tick_hostage_hold(g, &st_cl));
+    state.borrow_mut().tick_task = Some(id);
+}
+
+// ---------------------------------------------------------------------------
+// Standardized In-Game Mod Menu (`Hostage Shield v0.1.1`)
+// ---------------------------------------------------------------------------
+
+struct HostageMenu {
+    state: SharedState,
+    last_refresh_ms: u64,
+}
+
+impl HostageMenu {
+    fn new(state: SharedState) -> Self {
+        Self {
+            state,
+            last_refresh_ms: 0,
+        }
+    }
+
+    fn build_rows(&self) -> Vec<Row> {
+        let st = self.state.borrow();
+        let cfg = st.config;
+        let holding = st.sm.is_holding();
+
+        let status_val = st.sm.status_label();
+        let grab_label = match (holding, cfg.controller_preset.grab_hint()) {
+            (true, Some(pad)) => format!("Release Hostage (Alt+H / {pad})"),
+            (true, None) => String::from("Release Hostage (Alt+H)"),
+            (false, Some(pad)) => format!("Grab Hostage (Alt+H / {pad})"),
+            (false, None) => String::from("Grab Hostage (Alt+H)"),
+        };
+        let throw_label = match cfg.controller_preset.throw_hint() {
+            Some(pad) => format!("Throw Hostage (Alt+J / {pad})"),
+            None => String::from("Throw Hostage (Alt+J)"),
+        };
+        let execute_label = match cfg.controller_preset.execute_hint() {
+            Some(pad) => format!("Execute Hostage (Alt+X / {pad})"),
+            None => String::from("Execute Hostage (Alt+X)"),
+        };
+        let controller_desc = match cfg.controller_preset {
+            ControllerPreset::LbFace => {
+                "PS5 & Xbox: Hold L1/LB + Tri/Y (Grab/Release), O/B (Throw), Sq/X (Execute)."
+            }
+            ControllerPreset::Dpad => {
+                "PS5 & Xbox: D-Pad Right (Grab/Release), D-Pad Left (Throw), D-Pad Down (Execute)."
+            }
+            ControllerPreset::Off => {
+                "Controller shortcuts disabled. Cycle to enable PS5 / Xbox presets."
+            }
+        };
+
+        alloc::vec![
+            Row::action("Status")
+                .detail(status_val)
+                .description("Live hostage shield state. Works anywhere in freeroam."),
+            Row::action(grab_label)
+                .description("Grab the closest human ped on foot, or release your current hostage."),
+            Row::action(throw_label)
+                .description("Shove and launch your held hostage forward into enemies or out of the way."),
+            Row::action(execute_label)
+                .description("Fire a point-blank shot into your held hostage and release them."),
+            Row::action("Controller Controls")
+                .detail(cfg.controller_preset.label())
+                .description(controller_desc),
+            Row::toggle("Human Shield Damage Absorption", cfg.human_shield_absorption)
+                .description("Transfers frontal bullet hits onto your hostage and makes nearby cops hesitate."),
+            Row::toggle("Protect Partner (Jason/Lucia)", cfg.protect_partner)
+                .description("Never accidentally grab your partner Jason or Lucia as a hostage."),
+            Row::action("Grab Range")
+                .detail(cfg.grab_range_label())
+                .description("Maximum distance to grab a nearby human ped (2.5m / 3.5m / 4.5m)."),
+            Row::action("Throw Power")
+                .detail(cfg.throw_power.label())
+                .description("Shove velocity when throwing a hostage (Normal / Strong / Light)."),
+        ]
+    }
+}
+
+impl MenuHandler for HostageMenu {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        self.last_refresh_ms = g.now_ms();
+        let title = format!("Hostage Shield v{MOD_VERSION}");
+        Ok(Page::new(PAGE_MAIN, title, self.build_rows()))
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, ev: Event) -> Result<()> {
+        let Event::Selected {
+            page: PAGE_MAIN,
+            row,
+        } = ev
+        else {
+            return Ok(());
+        };
+
+        match row {
+            ROW_STATUS => {}
+            ROW_GRAB_RELEASE => {
+                action_grab_or_release(g, &self.state)?;
+            }
+            ROW_THROW => {
+                action_throw_hostage(g, &self.state)?;
+            }
+            ROW_EXECUTE => {
+                action_execute_hostage(g, &self.state)?;
+            }
+            ROW_CONTROLLER_PRESET => {
+                let mut st = self.state.borrow_mut();
+                st.config.controller_preset = st.config.controller_preset.cycle();
+                st.save_store(g);
+            }
+            ROW_SHIELD_ABSORB => {
+                let mut st = self.state.borrow_mut();
+                st.config.human_shield_absorption = !st.config.human_shield_absorption;
+                if let Ok(me) = g.player() {
+                    sync_shield_multiplier(&me, &mut st);
+                }
+                st.save_store(g);
+            }
+            ROW_PROTECT_PARTNER => {
+                let mut st = self.state.borrow_mut();
+                st.config.protect_partner = !st.config.protect_partner;
+                st.save_store(g);
+            }
+            ROW_GRAB_RANGE => {
+                let mut st = self.state.borrow_mut();
+                st.config.cycle_grab_range();
+                st.save_store(g);
+            }
+            ROW_THROW_POWER => {
+                let mut st = self.state.borrow_mut();
+                st.config.throw_power = st.config.throw_power.cycle();
+                st.save_store(g);
+            }
+            _ => {}
+        }
+
+        if let Some(p) = menu.page_mut() {
+            p.set_rows(self.build_rows());
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        let now = g.now_ms();
+        if now.saturating_sub(self.last_refresh_ms) >= MENU_REFRESH_MS {
+            self.last_refresh_ms = now;
+            if let Some(p) = menu.page_mut() {
+                p.set_rows(self.build_rows());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VIper Mod Registration
+// ---------------------------------------------------------------------------
+
+fn register(m: &mut Mod) {
+    let state: SharedState = Rc::new(RefCell::new(ModState::new()));
+
+    // Standardized Mod Menu (auto-assigned free F5–F12 key by VIper Launcher).
+    m.mod_menu(HostageMenu::new(Rc::clone(&state)));
+
+    // Dedicated rebindable hotkeys (auto-seeded into `mods/viper_hostage_shield.toml`).
+    {
+        let st = Rc::clone(&state);
+        m.action("grab_hostage", Chord::new(Key::H).alt(), move |g| {
+            action_grab_or_release(g, &st)
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        m.action("throw_hostage", Chord::new(Key::J).alt(), move |g| {
+            action_throw_hostage(g, &st)
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        m.action("execute_hostage", Chord::new(Key::X).alt(), move |g| {
+            action_execute_hostage(g, &st)
+        });
+    }
+
+    // On world entry: seed default keybindings into TOML, load persisted settings, and start poll loop.
+    {
+        let st = Rc::clone(&state);
+        m.on_start(move |g| {
+            #[cfg(not(test))]
+            ensure_launcher_keybindings_seeded();
+            st.borrow_mut().load_store(g);
+            ensure_tick_loop(g, &st);
+            let preset = st.borrow().config.controller_preset.label();
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: ready (Alt+H grab/release, Alt+J throw, Alt+X execute; controller={preset})"
+            );
+            Ok(())
+        });
+    }
+
+    // On hot-reload unload: cleanly release hostage and restore all ped/player overrides.
+    {
+        let st = Rc::clone(&state);
+        m.on_unload(move |g| {
+            release_hostage_internal(g, &st, true, None);
+            let mut s = st.borrow_mut();
+            s.sm.force_reset();
+            s.tick_task = None;
+            viper::log!("hostage-shield v{MOD_VERSION}: unloaded cleanly");
+            Ok(())
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Unit Tests (`cargo test --lib --target aarch64-apple-darwin`)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::f32::consts::{FRAC_PI_2, PI};
+
+    fn approx(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn hostage_anchor_north_and_rotated_headings() {
+        let origin = Vec3::new(10.0, 20.0, 5.0);
+
+        // Heading 0 = North (+Y), right = +X.
+        let north = compute_hostage_anchor(origin, 0.0, 0.68, 0.0, 0.0);
+        assert!(approx(north.x, 10.0, 1e-4));
+        assert!(approx(north.y, 20.68, 1e-4));
+        assert!(approx(north.z, 5.0, 1e-4));
+
+        // Heading +PI/2 = West (-X), right = +Y.
+        let west = compute_hostage_anchor(origin, FRAC_PI_2, 0.68, 0.0, 0.0);
+        assert!(approx(west.x, 9.32, 1e-4));
+        assert!(approx(west.y, 20.0, 1e-4));
+
+        // Heading PI = South (-Y).
+        let south = compute_hostage_anchor(origin, PI, 0.68, 0.0, 0.0);
+        assert!(approx(south.x, 10.0, 1e-4));
+        assert!(approx(south.y, 19.32, 1e-4));
+
+        // Aiming offset: shifts hostage left (-0.14 along right axis) and slightly crouched (-0.05 Z).
+        let aim_north = compute_hostage_anchor(
+            origin,
+            0.0,
+            HOSTAGE_FORWARD_OFFSET_M,
+            HOSTAGE_AIM_LATERAL_OFFSET_M,
+            HOSTAGE_AIM_CROUCH_Z_OFFSET_M,
+        );
+        assert!(approx(aim_north.x, 9.86, 1e-4));
+        assert!(approx(aim_north.y, 20.68, 1e-4));
+        assert!(approx(aim_north.z, 4.95, 1e-4));
+    }
+
+    #[test]
+    fn anchor_lerp_interpolates_and_snaps_when_far() {
+        let cur = Vec3::new(0.0, 0.0, 0.0);
+        let close = Vec3::new(1.0, 0.0, 0.0);
+        let mid = lerp_anchor(cur, close, 0.5, 2.8);
+        assert!(approx(mid.x, 0.5, 1e-4));
+
+        // Beyond snap_dist snaps immediately.
+        let far = Vec3::new(5.0, 0.0, 0.0);
+        let snapped = lerp_anchor(cur, far, 0.5, 2.8);
+        assert!(approx(snapped.x, 5.0, 1e-4));
+    }
+
+    #[test]
+    fn state_machine_full_lifecycle_transitions() {
+        let mut sm = HostageStateMachine::default();
+        assert_eq!(sm.phase(), HostagePhase::Idle);
+        assert_eq!(sm.status_label(), "Ready");
+        assert!(!sm.is_holding());
+
+        // Idle -> Holding
+        assert!(sm.grab(0x1234, 7, 1000));
+        assert!(sm.is_holding());
+        assert_eq!(sm.status_label(), "Holding Hostage");
+        assert_eq!(sm.held_target(), Some((0x1234, 7, 1000)));
+        // Cannot double-grab while holding
+        assert!(!sm.grab(0x5678, 8, 1050));
+
+        // Holding -> Thrown -> Idle after cooldown
+        assert_eq!(sm.throw(1500), Some((0x1234, 7)));
+        assert_eq!(sm.phase(), HostagePhase::Thrown { ended_ms: 1500 });
+        assert!(!sm.is_holding());
+        assert!(!sm.grab(0x5678, 8, 1600)); // still in 350ms post-action cooldown
+        assert_eq!(sm.tick(1850), HostagePhase::Idle);
+
+        // Idle -> Holding -> Executed -> Idle
+        assert!(sm.grab(0x2222, 9, 1900));
+        assert_eq!(sm.execute(2100), Some((0x2222, 9)));
+        assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2100 });
+        assert_eq!(sm.tick(2500), HostagePhase::Idle);
+
+        // Idle -> Holding -> Released -> Idle
+        assert!(sm.grab(0x3333, 10, 2600));
+        assert_eq!(sm.release(2900), Some((0x3333, 10)));
+        assert_eq!(sm.phase(), HostagePhase::Released { ended_ms: 2900 });
+        assert_eq!(sm.tick(3300), HostagePhase::Idle);
+
+        // Force reset from Holding
+        assert!(sm.grab(0x4444, 11, 3400));
+        sm.force_reset();
+        assert_eq!(sm.phase(), HostagePhase::Idle);
+    }
+
+    #[test]
+    fn partner_protection_and_eligibility_filtering() {
+        // Eligible human ped within range.
+        assert!(is_ped_eligible_for_grab(
+            false, true, true, false, false, true, 2.2, 3.5
+        ));
+        // Player itself rejected.
+        assert!(!is_ped_eligible_for_grab(
+            true, true, true, false, false, true, 0.0, 3.5
+        ));
+        // Dead ped rejected.
+        assert!(!is_ped_eligible_for_grab(
+            false, false, true, false, false, true, 1.5, 3.5
+        ));
+        // Animal / non-human rejected.
+        assert!(!is_ped_eligible_for_grab(
+            false, true, false, false, false, true, 1.5, 3.5
+        ));
+        // Ped in vehicle rejected.
+        assert!(!is_ped_eligible_for_grab(
+            false, true, true, true, false, true, 1.5, 3.5
+        ));
+        // Out of range rejected.
+        assert!(!is_ped_eligible_for_grab(
+            false, true, true, false, false, true, 3.6, 3.5
+        ));
+        // Partner rejected when protect_partner is On.
+        assert!(!is_ped_eligible_for_grab(
+            false, true, true, false, true, true, 1.8, 3.5
+        ));
+        // Partner allowed when protect_partner is Off.
+        assert!(is_ped_eligible_for_grab(
+            false, true, true, false, true, false, 1.8, 3.5
+        ));
+    }
+
+    #[test]
+    fn human_shield_damage_transfer_math() {
+        // Disabled or dead hostage -> no transfer.
+        assert_eq!(compute_shield_damage_transfer(20.0, false, true), None);
+        assert_eq!(compute_shield_damage_transfer(20.0, true, false), None);
+        assert_eq!(compute_shield_damage_transfer(0.0, true, true), None);
+
+        // 20 HP drop with shield on: 65% restored to player (13.0), 85% of that transferred (~11 HP).
+        let t = compute_shield_damage_transfer(20.0, true, true).expect("should transfer");
+        assert!(approx(t.restore_player_hp, 13.0, 1e-4));
+        assert_eq!(t.hostage_damage, 11);
+
+        // Small grazing hit still transfers at least 1 HP.
+        let small = compute_shield_damage_transfer(1.5, true, true).expect("small transfer");
+        assert!(small.restore_player_hp > 0.9);
+        assert!(small.hostage_damage >= 1);
+    }
+
+    #[test]
+    fn throw_velocity_presets_and_direction() {
+        let dir_north = Vec3::new(0.0, 1.0, -0.3);
+        let stationary = Vec3::ZERO;
+
+        let light = compute_throw_velocity(dir_north, stationary, ThrowPower::Light);
+        let normal = compute_throw_velocity(dir_north, stationary, ThrowPower::Normal);
+        let strong = compute_throw_velocity(dir_north, stationary, ThrowPower::Strong);
+
+        assert!(approx(light.x, 0.0, 1e-4));
+        assert!(approx(light.y, 7.5, 1e-3));
+        assert!(approx(light.z, 2.2, 1e-3));
+
+        assert!(normal.y > light.y && strong.y > normal.y);
+        assert!(normal.z > light.z && strong.z > normal.z);
+
+        // Diagonal look direction gets normalized horizontally + inherits 45% of player velocity.
+        let diag = Vec3::new(3.0, 4.0, 0.0); // (0.6, 0.8)
+        let running = Vec3::new(2.0, 0.0, 0.0);
+        let vel = compute_throw_velocity(diag, running, ThrowPower::Normal);
+        assert!(approx(vel.x, 0.6 * 11.5 + 0.9, 1e-2));
+        assert!(approx(vel.y, 0.8 * 11.5, 1e-2));
+    }
+
+    #[test]
+    fn toml_keybind_seeding_preserves_user_rebinds() {
+        // Fresh empty file seeds all 3 hotkeys.
+        let seeded = seed_missing_keybindings_toml("").expect("should seed fresh file");
+        let (cfg, _) = Config::parse(&seeded);
+        assert_eq!(cfg.get("keys.grab_hostage"), Some("Alt+H"));
+        assert_eq!(cfg.get("keys.throw_hostage"), Some("Alt+J"));
+        assert_eq!(cfg.get("keys.execute_hostage"), Some("Alt+X"));
+
+        // Re-running on already seeded file is a no-op.
+        assert!(seed_missing_keybindings_toml(&seeded).is_none());
+
+        // Existing user rebind + menu key + [mod] settings are preserved verbatim.
+        let custom = "[keys]\nmenu = \"F7\"\ngrab_hostage = \"Ctrl+G\"\n\n[mod]\nfoo = \"bar\"\n";
+        let updated = seed_missing_keybindings_toml(custom).expect("should fill missing keys");
+        let (cfg2, _) = Config::parse(&updated);
+        assert_eq!(cfg2.get("keys.menu"), Some("F7"));
+        assert_eq!(cfg2.get("keys.grab_hostage"), Some("Ctrl+G"));
+        assert_eq!(cfg2.get("keys.throw_hostage"), Some("Alt+J"));
+        assert_eq!(cfg2.get("keys.execute_hostage"), Some("Alt+X"));
+        assert_eq!(cfg2.get("mod.foo"), Some("bar"));
+    }
+
+    #[test]
+    fn controller_preset_lb_face_actions_and_holding_gating() {
+        let mut poll = ControllerPollState::default();
+        let none = ControllerInput::default();
+
+        // Face buttons alone without L1/LB never trigger.
+        let y_only = ControllerInput {
+            face_y: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, y_only, false, false, 1000),
+            None
+        );
+
+        // L1/LB + Triangle/Y grabs when idle.
+        let lb_y = ControllerInput {
+            lb: true,
+            face_y: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1100),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, true, false, 1200),
+            None
+        );
+
+        // L1/LB + Circle/B does nothing when NOT holding, throws when holding.
+        let lb_b = ControllerInput {
+            lb: true,
+            face_b: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_b, false, false, 1500),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 1520),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_b, true, false, 1600),
+            Some(ControllerAction::Throw)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 1700),
+            None
+        );
+
+        // L1/LB + Square/X does nothing when NOT holding, executes when holding.
+        let lb_x = ControllerInput {
+            lb: true,
+            face_x: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_x, false, false, 2000),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 2020),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_x, true, false, 2100),
+            Some(ControllerAction::Execute)
+        );
+
+        // D-Pad presses are ignored in LbFace preset.
+        let dpad_all = ControllerInput {
+            dpad_right: true,
+            dpad_left: true,
+            dpad_down: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, dpad_all, true, false, 2500),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_preset_dpad_controls() {
+        let mut poll = ControllerPollState::default();
+        let none = ControllerInput::default();
+
+        // D-Pad Right grabs/releases on foot.
+        let right = ControllerInput {
+            dpad_right: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, right, false, false, 1000),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, none, true, false, 1050),
+            None
+        );
+
+        // D-Pad Left throws only while holding.
+        let left = ControllerInput {
+            dpad_left: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, left, false, false, 1300),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, none, false, false, 1320),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, left, true, false, 1400),
+            Some(ControllerAction::Throw)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, none, false, false, 1450),
+            None
+        );
+
+        // D-Pad Down executes only while holding.
+        let down = ControllerInput {
+            dpad_down: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, down, false, false, 1700),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, none, false, false, 1720),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, down, true, false, 1800),
+            Some(ControllerAction::Execute)
+        );
+
+        // L1/LB + Face Buttons are ignored in D-Pad preset.
+        let lb_y = ControllerInput {
+            lb: true,
+            face_y: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, lb_y, true, false, 2200),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_edge_trigger_no_repeat_while_held_and_debounce() {
+        let mut poll = ControllerPollState::default();
+        let lb_y = ControllerInput {
+            lb: true,
+            face_y: true,
+            ..Default::default()
+        };
+        let none = ControllerInput::default();
+
+        // First press at t=100 fires once.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 100),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        // Holding continuously (even past 250ms debounce) NEVER re-triggers grab+release!
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 116),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 500),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2000),
+            None
+        );
+
+        // Release and re-press within 250ms debounce window is ignored.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, true, false, 2100),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2150),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 2200),
+            None
+        );
+        assert_eq!(
+            poll.poll(
+                ControllerPreset::LbFace,
+                lb_y,
+                false,
+                false,
+                2150 + CONTROLLER_DEBOUNCE_MS - 1
+            ),
+            None
+        );
+        // Release and press at/after 250ms fires cleanly.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 2410),
+            None
+        );
+        assert_eq!(
+            poll.poll(
+                ControllerPreset::LbFace,
+                lb_y,
+                false,
+                false,
+                2150 + CONTROLLER_DEBOUNCE_MS + 20
+            ),
+            Some(ControllerAction::GrabOrRelease)
+        );
+    }
+
+    #[test]
+    fn controller_off_preset_and_menu_open_suppression() {
+        let mut poll = ControllerPollState::default();
+        let all_down = ControllerInput {
+            lb: true,
+            face_y: true,
+            face_b: true,
+            face_x: true,
+            dpad_right: true,
+            dpad_left: true,
+            dpad_down: true,
+        };
+        let none = ControllerInput::default();
+
+        // Off preset never triggers anything.
+        assert_eq!(
+            poll.poll(ControllerPreset::Off, all_down, false, false, 100),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Off, all_down, true, false, 500),
+            None
+        );
+
+        // Menu open (`menu_blocking = true`) suppresses all controller actions.
+        let lb_y = ControllerInput {
+            lb: true,
+            face_y: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, true, 1000),
+            None
+        );
+        // Still held on the first frame after menu closes -> still suppressed until released!
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1050),
+            None
+        );
+        // After releasing and pressing fresh with menu closed -> triggers cleanly.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 1100),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1400),
+            Some(ControllerAction::GrabOrRelease)
+        );
+    }
+
+    #[test]
+    fn controller_preset_persistence_and_pad_state_merge() {
+        assert_eq!(HostageConfig::default().controller_preset, ControllerPreset::LbFace);
+        assert_eq!(ControllerPreset::from_u64(0), ControllerPreset::LbFace);
+        assert_eq!(ControllerPreset::from_u64(1), ControllerPreset::Dpad);
+        assert_eq!(ControllerPreset::from_u64(2), ControllerPreset::Off);
+        assert_eq!(ControllerPreset::from_u64(99), ControllerPreset::LbFace);
+
+        assert_eq!(ControllerPreset::LbFace.cycle(), ControllerPreset::Dpad);
+        assert_eq!(ControllerPreset::Dpad.cycle(), ControllerPreset::Off);
+        assert_eq!(ControllerPreset::Off.cycle(), ControllerPreset::LbFace);
+
+        let pad = PadState {
+            buttons: pad::BTN_LB | pad::BTN_Y,
+            connected: true,
+            ..Default::default()
+        };
+        let native = ControllerInput {
+            dpad_right: true,
+            ..Default::default()
+        };
+        let merged = ControllerInput::from_pad(&pad).merge(native);
+        assert!(merged.lb);
+        assert!(merged.face_y);
+        assert!(merged.dpad_right);
+        assert!(!merged.face_b);
+        assert!(!merged.face_x);
+    }
+}
