@@ -74,7 +74,7 @@ mod hotkeys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.4";
+const MOD_VERSION: &str = "0.1.5";
 
 // GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
 // so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
