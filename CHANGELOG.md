@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.4
+
+- **Fix: the hostage no longer flickers, and the grab holds.** Every frame the mod used to teleport
+  the hostage in front of you, and every 0.35 s it cleared all their tasks. That restarted their
+  animation each time, while the game kept making them flee from your gun. A hostile NPC could
+  also start the game's own melee grab on you and slip out. On top of that, a hands-up pose was
+  written into their skeleton out of step with the game's animation, so it alternated with it
+  from frame to frame.
+- Now the hostage is attached to you once, close in front and a little to your left (aim past
+  their right shoulder), and the game carries them with you. While held they count as your
+  companion, so they don't flee from your gun or fight back. If something still breaks the hold,
+  they are put back. On release, throw or execute they are detached and go back to a civilian
+  (or player-hating, if they were hostile) relationship group.
+- No more skeleton-written hands-up pose (it was the flicker); the frightened face stays.
+- PS5/Xbox controller: L1/LB + Triangle/Y now registers while L1/LB is held. Before, the hold
+  could drop out once the weapon wheel came up.
+- Keys unchanged: 2 grab/release, 3 throw, 4 execute.
+
 ## v0.1.3
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

@@ -1,4 +1,4 @@
-//! Hostage Shield (`viper_hostage_shield` v0.1.1) for GTA VI (VIper).
+//! Hostage Shield (`viper_hostage_shield`) for GTA VI (VIper).
 //!
 //! Hold any nearby living human ped as a hostage / human shield anywhere in freeroam
 //! (outside of robberies), with full **Keyboard** and **PS5 (DualSense) / Xbox Controller**
@@ -7,9 +7,10 @@
 //!   - Grabs the closest eligible living human ped on foot within configurable range
 //!     (`2.5m` / `3.5m` / `4.5m`), skipping the player, peds in vehicles, and your partner
 //!     (Jason/Lucia) when `Protect Partner` is enabled.
-//!   - Smoothly locks the hostage directly in front of the player (`~0.68m` forward offset),
-//!     matching player facing yaw, clearing combat/flee tasks, and applying a terrified
-//!     hands-up procedural RAGE9 `crSkeleton` posture + `FacialController` expression.
+//!   - Attaches the hostage to the player once (`ATTACH_ENTITY_TO_ENTITY`, close in front and a
+//!     little left), puts them in the player's relationship group while held (no fleeing from the
+//!     player's gun, no fighting back), and gives them a frightened `FacialController` expression.
+//!     A broken hold (melee, the game) is attached again; nothing is teleported per frame.
 //!   - Pressing `2` (or the controller bind / menu row) again releases them cleanly
 //!     and sends them fleeing in panic (`Ped::flee_from`).
 //! - **Shoot at Enemies While Holding Hostage**:
@@ -50,7 +51,7 @@ use viper::audio;
 use viper::camera;
 use viper::controls::{self, Control};
 use viper::facial::{
-    quat_from_euler, quat_mul, quat_normalize, FacialController, FacialPreset, SkeletonBufferView,
+    FacialController, FacialPreset, SkeletonBufferView,
 };
 use viper::glb::bones as skel_bones;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
@@ -58,8 +59,8 @@ use viper::native_mesh;
 use viper::pad::{self, PadButton, PadState};
 use viper::query::Force;
 use viper::{
-    Chord, DamageType, DeathState, Flow, Game, Key, Mod, Model, Ped, Result, TaskId, TaskKind,
-    Vec3,
+    Chord, DamageType, DeathState, Flow, Game, Key, Mod, Model, Ped, RelationshipGroup, Result,
+    TaskId, TaskKind, Vec3,
 };
 use viper_rt::command::{self as raw, Args, Handle};
 use viper_rt::config::Config;
@@ -73,13 +74,16 @@ mod hotkeys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.3";
+const MOD_VERSION: &str = "0.1.4";
 
 // GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
 // so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
 const CTRL_OPEN_WHEEL_MENU: Control = Control::named("INPUT_OPEN_WHEEL_MENU");
 const CTRL_SELECT_WEAPON: Control = Control::named("INPUT_SELECT_WEAPON");
 const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
+// On foot, pad LB drives this one, and it stays held for the whole LB hold, also once the weapon
+// wheel is up (the wheel controls above drop out 0.1-0.45 s into the hold).
+const CTRL_LB_HELD: Control = Control::named("INPUT_OPEN_VEHICLE_TRUNK_MENU");
 const CTRL_FRONTEND_Y: Control = Control::named("INPUT_FRONTEND_Y");
 const CTRL_FRONTEND_CANCEL: Control = Control::named("INPUT_FRONTEND_CANCEL");
 const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");
@@ -109,6 +113,9 @@ const NATIVE_IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
 const NATIVE_GET_RELATIONSHIP_BETWEEN_PEDS: u64 = 0xF150_8EDE_145A_52C5;
 const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
 const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
+const HASH_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7;
+const HASH_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629;
+const HASH_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
 
 // Verified GTA VI 1.0.2.1 frontend audio hashes.
 const MENU_SOUNDS: u32 = 0xC39B_8368;
@@ -120,13 +127,14 @@ const FALLBACK_PISTOL_HASH: u32 = 0x1B06_D571;
 
 // Relationship level: Hate (hostile enemies / cops actively attacking).
 const REL_HATE: u32 = 5;
+// Relationship level: Dislike.
+const REL_DISLIKE: u32 = 4;
 
 // Hostage positioning & physics constants.
 const HOSTAGE_FORWARD_OFFSET_M: f32 = 0.68;
-const HOSTAGE_AIM_LATERAL_OFFSET_M: f32 = -0.14;
-const HOSTAGE_AIM_CROUCH_Z_OFFSET_M: f32 = -0.05;
-const HOSTAGE_ANCHOR_LERP_ALPHA: f32 = 0.55;
-const HOSTAGE_SNAP_DIST_M: f32 = 2.8;
+// Where the hostage rides on the player while held (player space: right, forward, up), attached once:
+// close in front and a little to the left, so the player aims past their right shoulder.
+const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.12, 0.42, 0.0);
 const WATER_SURFACE_MARGIN_M: f32 = 0.35;
 const PLAYER_RAGDOLL_FALL_VEL_Z: f32 = -6.5;
 
@@ -144,7 +152,11 @@ const TICK_INTERVAL_MS: u64 = 16;
 const POST_ACTION_COOLDOWN_MS: u64 = 350;
 const CONTROLLER_DEBOUNCE_MS: u64 = 250;
 const CHORD_SUPPRESS_TAIL_MS: u64 = 220;
-const TASK_REFRESH_INTERVAL_MS: u64 = 350;
+// The hostage counts as out of the hold this far (m, horizontal) from where the hold puts them.
+const HOLD_BROKEN_M: f32 = 0.6;
+// How often the hold is checked (and repaired when broken). Tasks are never cleared on a timer:
+// that restarted the hostage's animation every time (the flicker).
+const TASK_REFRESH_INTERVAL_MS: u64 = 1000;
 const MENU_REFRESH_MS: u64 = 250;
 
 // Grab range presets (meters).
@@ -473,24 +485,6 @@ fn compute_hostage_anchor(
     )
 }
 
-/// Smoothly interpolates `current` toward `target` by `alpha` (`0..=1`), snapping directly
-/// if the separation exceeds `snap_dist` (e.g., teleport or obstacle catch-up).
-fn lerp_anchor(current: Vec3, target: Vec3, alpha: f32, snap_dist: f32) -> Vec3 {
-    if !current.is_finite() || !target.is_finite() {
-        return target;
-    }
-    let dist = current.distance(target);
-    if dist >= snap_dist || dist <= 0.005 {
-        return target;
-    }
-    let t = alpha.clamp(0.0, 1.0);
-    Vec3::new(
-        current.x + (target.x - current.x) * t,
-        current.y + (target.y - current.y) * t,
-        current.z + (target.z - current.z) * t,
-    )
-}
-
 /// Evaluates whether a candidate ped is eligible to be grabbed as a hostage.
 fn is_ped_eligible_for_grab(
     is_player: bool,
@@ -802,6 +796,9 @@ struct Natives {
     resolved: bool,
     shoot_ignore: Option<usize>,
     shoot_basic: Option<usize>,
+    attach: Option<usize>,
+    detach: Option<usize>,
+    collision: Option<usize>,
 }
 
 impl Natives {
@@ -810,6 +807,9 @@ impl Natives {
             resolved: false,
             shoot_ignore: None,
             shoot_basic: None,
+            attach: None,
+            detach: None,
+            collision: None,
         }
     }
 
@@ -827,11 +827,60 @@ impl Natives {
         };
         self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
         self.shoot_basic = find(HASH_SHOOT_BASIC);
+        self.attach = find(HASH_ATTACH_ENTITY_TO_ENTITY);
+        self.detach = find(HASH_DETACH_ENTITY);
+        self.collision = find(HASH_SET_ENTITY_COLLISION);
         viper::log!(
-            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={}",
+            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={}",
             self.shoot_ignore.is_some(),
-            self.shoot_basic.is_some()
+            self.shoot_basic.is_some(),
+            self.attach.is_some(),
+            self.detach.is_some(),
+            self.collision.is_some()
         );
+    }
+
+    /// `ATTACH_ENTITY_TO_ENTITY` (verified 14-slot layout): `child` rides `parent`'s bone at a fixed
+    /// offset; the game moves it with the parent every frame, so nothing fights over its position.
+    fn attach(&mut self, child: Handle, parent: Handle, bone_idx: i32, pos: Vec3, rot_rad: Vec3) -> bool {
+        self.ensure();
+        let Some(f) = self.attach else { return false };
+        let mut a = Args::new();
+        a.handle(child)
+            .handle(parent)
+            .i32(bone_idx)
+            .vec3(pos)
+            .vec3(rot_rad) // radians (measured live 2026-12-10)
+            .bool(false) // useSoftPinning
+            .bool(false) // collision
+            .bool(true) // isPed
+            .bool(true) // fixedRot
+            .i32(2); // rotationOrder
+        // SAFETY: handler resolved by hash from the running game; 14-slot layout verified.
+        unsafe { raw::invoke(f, &a, 0) };
+        true
+    }
+
+    /// `DETACH_ENTITY(entity, dynamic, collision)`.
+    fn detach(&mut self, ent: Handle) {
+        self.ensure();
+        if let Some(f) = self.detach {
+            let mut a = Args::new();
+            a.handle(ent).bool(true).bool(true);
+            // SAFETY: handler resolved by hash from the running game.
+            unsafe { raw::invoke(f, &a, 0) };
+        }
+    }
+
+    /// `SET_ENTITY_COLLISION(entity, on, keepPhysics)`.
+    fn set_collision(&mut self, ent: Handle, on: bool) {
+        self.ensure();
+        if let Some(f) = self.collision {
+            let mut a = Args::new();
+            a.handle(ent).bool(on).bool(true).bool(false);
+            // SAFETY: handler resolved by hash from the running game.
+            unsafe { raw::invoke(f, &a, 0) };
+        }
     }
 
     fn shoot_bullet(
@@ -914,7 +963,7 @@ fn is_protagonist_model(m: Model) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Direct RAGE9 crSkeleton hands-up terrified hostage posing & right-hand bone pos
+// Bone positions (right hand, head) for the execute shot
 // ---------------------------------------------------------------------------
 
 fn frac01(x: f32) -> f32 {
@@ -926,30 +975,6 @@ fn smooth_pulse(t: f32) -> f32 {
     let c = t.clamp(0.0, 1.0);
     let s = 4.0 * c * (1.0 - c);
     s * s * (3.0 - 2.0 * s)
-}
-
-fn add_bone_euler(
-    view: &mut SkeletonBufferView,
-    skel: usize,
-    bone_id: u32,
-    pitch: f32,
-    yaw: f32,
-    roll: f32,
-) -> Option<usize> {
-    let idx = native_mesh::skeleton_bone_index(skel, bone_id)?;
-    if idx < 0 {
-        return None;
-    }
-    let bone_idx = idx as usize;
-    let slot = view.bone_to_slot(bone_idx)?;
-    let mut local = view.read_local(slot)?;
-    let delta = quat_from_euler(pitch, yaw, roll);
-    local.rot = quat_normalize(quat_mul(local.rot, delta));
-    if view.write_local(slot, local) {
-        Some(bone_idx)
-    } else {
-        None
-    }
 }
 
 /// Reads the world-space position of a bone on `ped` (e.g. `SKEL_R_HAND` or `SKEL_HEAD`).
@@ -973,90 +998,6 @@ fn bone_world_pos(ped: &Ped<'_>, bone_id: u32) -> Option<Vec3> {
     Some(ped_pos + right * obj.trans[0] + fwd * obj.trans[1] + up * obj.trans[2])
 }
 
-/// Applies a terrified hands-up procedural `crSkeleton` posture to the held hostage:
-/// upper arms raised, forearms bent up, slight fearful hunch, and subtle nervous head tremble.
-fn apply_hostage_terrified_pose(ped: &Ped<'_>, elapsed_s: f32) {
-    let skel = native_mesh::ped_skeleton(ped);
-    if skel == 0 {
-        return;
-    }
-    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(ped)`.
-    let Some(mut view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
-        return;
-    };
-
-    // Smooth blend-in over the first 0.22s after grabbing.
-    let blend = (elapsed_s / 0.22).clamp(0.0, 1.0);
-    // Subtle nervous shiver oscillation without libm.
-    let shiver_phase = frac01(elapsed_s * 4.5);
-    let shiver = (smooth_pulse(shiver_phase) - 0.5) * 0.08 * blend;
-
-    let mut dirty = Vec::with_capacity(10);
-    // Slight fearful hunch in upper spine.
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_SPINE2, 0.14 * blend, 0.0, 0.0) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_SPINE3, 0.12 * blend, 0.0, shiver * 0.5) {
-        dirty.push(i);
-    }
-    // Head tilted slightly down & trembling nervously.
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_HEAD, 0.16 * blend, shiver * 1.4, -0.06 * blend) {
-        dirty.push(i);
-    }
-    // Left arm raised in hands-up surrender.
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_L_UPPER_ARM,
-        0.95 * blend,
-        0.25 * blend,
-        -0.55 * blend,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_L_FOREARM,
-        0.75 * blend,
-        -0.25 * blend,
-        0.15 * blend,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_L_HAND, -0.15 * blend, 0.0, 0.10 * blend) {
-        dirty.push(i);
-    }
-    // Right arm raised in hands-up surrender.
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_R_UPPER_ARM,
-        0.95 * blend,
-        -0.25 * blend,
-        0.55 * blend,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(
-        &mut view,
-        skel,
-        skel_bones::SKEL_R_FOREARM,
-        0.75 * blend,
-        0.25 * blend,
-        -0.15 * blend,
-    ) {
-        dirty.push(i);
-    }
-    if let Some(i) = add_bone_euler(&mut view, skel, skel_bones::SKEL_R_HAND, -0.15 * blend, 0.0, -0.10 * blend) {
-        dirty.push(i);
-    }
-
-    if !dirty.is_empty() {
-        view.propagate_bones(&dirty);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mod runtime state & persistence (`g.store()`)
 // ---------------------------------------------------------------------------
@@ -1064,6 +1005,17 @@ fn apply_hostage_terrified_pose(ped: &Ped<'_>, elapsed_s: f32) {
 struct SavedHostageOverrides {
     hostage_can_ragdoll: bool,
     player_bullet_mult: Option<f32>,
+    /// The hostage was hostile to the player (Dislike or Hate) before the grab: the relationship
+    /// group they go back to on release.
+    hostage_was_hostile: bool,
+}
+
+/// The relationship group a released hostage goes back to. The game has no way to read a ped's
+/// group, so it is picked from how they treated the player before the grab (when the game has the
+/// group; otherwise they stay with the player's).
+fn release_group(g: &Game<'_>, was_hostile: bool) -> Option<RelationshipGroup> {
+    let names: &[&str] = if was_hostile { &["HATES_PLAYER", "CIVMALE"] } else { &["CIVMALE"] };
+    names.iter().map(|n| RelationshipGroup::from_name(n)).find(|grp| g.has_relationship_group(*grp))
 }
 
 /// The hotkeys as the player reads them (their bindings, else the defaults).
@@ -1171,6 +1123,10 @@ fn find_live_ped<'g>(g: &'g Game<'g>, addr: usize, slot: u32) -> Option<Ped<'g>>
     None
 }
 
+fn my_pos_now(me: &Ped<'_>) -> Vec3 {
+    me.position().unwrap_or(Vec3::ZERO)
+}
+
 fn is_player_in_water(g: &Game<'_>, pos: Vec3) -> bool {
     g.water_height(pos)
         .ok()
@@ -1257,7 +1213,14 @@ fn find_closest_grabbable_ped<'g>(
 fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
     if let Some(saved) = st.saved_overrides.take() {
         if let Some(h) = hostage {
+            if let Ok(hh) = h.handle() {
+                st.natives.detach(hh);
+                st.natives.set_collision(hh, true);
+            }
             let _ = h.set_can_ragdoll(saved.hostage_can_ragdoll);
+            if let Some(grp) = release_group(g, saved.hostage_was_hostile) {
+                let _ = h.set_relationship_group(grp);
+            }
         }
         if let Some(orig_mult) = saved.player_bullet_mult {
             if let Ok(me) = g.player() {
@@ -1349,6 +1312,7 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let addr = target.entity().address();
     let slot = target.entity().slot();
     let hostage_can_ragdoll = target.can_ragdoll().unwrap_or(true);
+    let hostage_was_hostile = ped_relationship_to(g, &target, &me).is_some_and(|r| r >= REL_DISLIKE);
     let player_bullet_mult = if shield_absorb {
         let orig = me.damage_multiplier(DamageType::BULLET).unwrap_or(1.0);
         let _ = me.set_damage_multiplier(DamageType::BULLET, orig * SHIELD_PLAYER_BULLET_MULT);
@@ -1368,6 +1332,7 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         st.saved_overrides = Some(SavedHostageOverrides {
             hostage_can_ragdoll,
             player_bullet_mult,
+            hostage_was_hostile,
         });
         st.last_player_hp = me.entity().health().ok().map(|(hp, _)| hp);
         st.last_task_refresh_ms = now;
@@ -1377,14 +1342,31 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         st.facial.set_preset(FacialPreset::Surprised);
     }
 
-    // Lock hostage cleanly in front of the player, disarm/pacify their tasks.
+    // Pacify the hostage once, then attach them in front of the player: from here the game carries
+    // them with the player every frame (no per-frame teleports fighting their own movement).
+    // In the player's relationship group while held: a hostage that is the player's companion
+    // neither flees from the player's gun nor fights back (a hostile ped otherwise starts the
+    // game's own melee grab on the player and breaks the hold).
     let _ = target.set_can_ragdoll(false);
+    let _ = target.set_relationship_group(RelationshipGroup::PLAYER);
     let _ = target.clear_tasks();
-    let _ = target.stand_still(Some(600));
-    if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
-        let anchor = compute_hostage_anchor(my_pos, my_heading, HOSTAGE_FORWARD_OFFSET_M, 0.0, 0.0);
-        let _ = target.entity().set_position(anchor);
-        let _ = target.entity().set_heading(my_heading);
+    let _ = target.stand_still(None);
+    let attached = match (target.handle(), me.handle()) {
+        (Ok(th), Ok(mh)) => {
+            let mut st = state.borrow_mut();
+            st.natives.set_collision(th, false);
+            st.natives.attach(th, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO)
+        }
+        _ => false,
+    };
+    if !attached {
+        // No attach native: put them in front of the player once (the old behaviour without the
+        // per-frame fight).
+        if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+            let anchor = compute_hostage_anchor(my_pos, my_heading, HOSTAGE_FORWARD_OFFSET_M, 0.0, 0.0);
+            let _ = target.entity().set_position(anchor);
+            let _ = target.entity().set_heading(my_heading);
+        }
     }
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
@@ -1543,7 +1525,8 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
 
 fn read_native_controller_input(g: &Game<'_>) -> ControllerInput {
     ControllerInput {
-        lb: controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
+        lb: controls::pressed(g, CTRL_LB_HELD)
+            || controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
             || controls::pressed(g, CTRL_SELECT_WEAPON)
             || controls::pressed(g, CTRL_FRONTEND_LB),
         face_y: controls::pressed(g, controls::ENTER) || controls::pressed(g, CTRL_FRONTEND_Y),
@@ -1767,43 +1750,11 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
 
-    // 1. Anchor hostage directly in front of player (shifting slightly left when aiming over shoulder).
-    let aiming = g.is_aiming() || controls::pressed(g, controls::AIM);
-    let my_pos = me.position()?;
-    let target_heading = if aiming {
-        g.gameplay_camera().rotation.yaw
-    } else {
-        me.heading()?
-    };
-    let lateral = if aiming {
-        HOSTAGE_AIM_LATERAL_OFFSET_M
-    } else {
-        0.0
-    };
-    let z_off = if aiming {
-        HOSTAGE_AIM_CROUCH_Z_OFFSET_M
-    } else {
-        0.0
-    };
-    let target_anchor = compute_hostage_anchor(
-        my_pos,
-        target_heading,
-        HOSTAGE_FORWARD_OFFSET_M,
-        lateral,
-        z_off,
-    );
-    let cur_pos = hostage.position().unwrap_or(target_anchor);
-    let next_pos = lerp_anchor(cur_pos, target_anchor, HOSTAGE_ANCHOR_LERP_ALPHA, HOSTAGE_SNAP_DIST_M);
-
-    let _ = hostage.entity().set_position(next_pos);
-    let _ = hostage.entity().set_heading(target_heading);
-    if let Ok(my_vel) = me.velocity() {
-        let _ = hostage.entity().set_velocity(my_vel);
-    }
-
-    // 2. Keep hostage tasks pacified (no fleeing/fighting while held).
+    // 1. The hostage rides the player (attached at grab); nothing to move here.
+    // 2. Keep them pacified: only when they have started to flee or fight, give them the hold task
+    //    again (no clear_tasks on a timer: that restarted their animation, the flicker).
     let elapsed_s = now.saturating_sub(grabbed_ms) as f32 * 0.001;
-    let should_refresh_tasks = {
+    let should_check_tasks = {
         let mut st = state.borrow_mut();
         if now.saturating_sub(st.last_task_refresh_ms) >= TASK_REFRESH_INTERVAL_MS {
             st.last_task_refresh_ms = now;
@@ -1812,13 +1763,25 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             false
         }
     };
-    if should_refresh_tasks {
-        let _ = hostage.clear_tasks();
-        let _ = hostage.stand_still(Some(600));
+    if should_check_tasks {
+        // Still where the hold puts them? If something broke the attachment (a melee move, a
+        // vehicle, the game itself), attach them again; and keep them on the hold task.
+        let expected = compute_hostage_anchor(my_pos_now(&me), me.heading().unwrap_or(0.0), HOSTAGE_HOLD_OFFSET.y, HOSTAGE_HOLD_OFFSET.x, 0.0);
+        let off = hostage.position().map(|p| Vec3::new(p.x - expected.x, p.y - expected.y, 0.0).length()).unwrap_or(0.0);
+        if off > HOLD_BROKEN_M {
+            if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
+                let mut st = state.borrow_mut();
+                st.natives.set_collision(hh, false);
+                st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
+            }
+            let _ = hostage.stand_still(None);
+            viper::log!("hostage-shield v{MOD_VERSION}: hold broken ({off:.2} m off); attached again");
+        }
     }
 
-    // 3. Apply terrified hands-up procedural skeleton pose + facial expression.
-    apply_hostage_terrified_pose(&hostage, elapsed_s);
+    // 3. Frightened face. (No body pose written into the skeleton any more: the mod's timer isn't
+    //    in step with the animation update, so a written pose alternated with the animated one
+    //    from frame to frame, and it compounded when the animation skipped a frame: the flicker.)
     {
         let mut st = state.borrow_mut();
         st.facial.pose.intensity = 0.85 + 0.15 * smooth_pulse(frac01(elapsed_s * 2.2));
@@ -1870,7 +1833,7 @@ fn ensure_tick_loop(g: &Game<'_>, state: &SharedState) {
 }
 
 // ---------------------------------------------------------------------------
-// Standardized In-Game Mod Menu (`Hostage Shield v0.1.1`)
+// Standardized In-Game Mod Menu (`Hostage Shield`)
 // ---------------------------------------------------------------------------
 
 struct HostageMenu {
@@ -2129,30 +2092,11 @@ mod tests {
         assert!(approx(south.x, 10.0, 1e-4));
         assert!(approx(south.y, 19.32, 1e-4));
 
-        // Aiming offset: shifts hostage left (-0.14 along right axis) and slightly crouched (-0.05 Z).
-        let aim_north = compute_hostage_anchor(
-            origin,
-            0.0,
-            HOSTAGE_FORWARD_OFFSET_M,
-            HOSTAGE_AIM_LATERAL_OFFSET_M,
-            HOSTAGE_AIM_CROUCH_Z_OFFSET_M,
-        );
-        assert!(approx(aim_north.x, 9.86, 1e-4));
-        assert!(approx(aim_north.y, 20.68, 1e-4));
-        assert!(approx(aim_north.z, 4.95, 1e-4));
-    }
-
-    #[test]
-    fn anchor_lerp_interpolates_and_snaps_when_far() {
-        let cur = Vec3::new(0.0, 0.0, 0.0);
-        let close = Vec3::new(1.0, 0.0, 0.0);
-        let mid = lerp_anchor(cur, close, 0.5, 2.8);
-        assert!(approx(mid.x, 0.5, 1e-4));
-
-        // Beyond snap_dist snaps immediately.
-        let far = Vec3::new(5.0, 0.0, 0.0);
-        let snapped = lerp_anchor(cur, far, 0.5, 2.8);
-        assert!(approx(snapped.x, 5.0, 1e-4));
+        // A lateral and a height offset move along right and up.
+        let off = compute_hostage_anchor(origin, 0.0, HOSTAGE_FORWARD_OFFSET_M, -0.14, -0.05);
+        assert!(approx(off.x, 9.86, 1e-4));
+        assert!(approx(off.y, 20.68, 1e-4));
+        assert!(approx(off.z, 4.95, 1e-4));
     }
 
     #[test]

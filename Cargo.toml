@@ -1,7 +1,7 @@
 [package]
 name = "viper-hostage-shield"
 description = "Hold any nearby human ped as a hostage / human shield anywhere in freeroam (outside of robberies): shoot enemies over their shoulder with frontal damage absorption, throw them forward, execute them point-blank, or release them in panic."
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
