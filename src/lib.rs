@@ -3,14 +3,14 @@
 //! Hold any nearby living human ped as a hostage / human shield anywhere in freeroam
 //! (outside of robberies), with full **Keyboard** and **PS5 (DualSense) / Xbox Controller**
 //! support:
-//! - **Grab / Release Hostage (`grab_hostage`, default `Alt+H` | Controller: `L1/LB + Triangle/Y` or `D-Pad Right`)**:
+//! - **Grab / Release Hostage (`grab_hostage`, default `2` | Controller: `L1/LB + Triangle/Y` or `D-Pad Right`)**:
 //!   - Grabs the closest eligible living human ped on foot within configurable range
 //!     (`2.5m` / `3.5m` / `4.5m`), skipping the player, peds in vehicles, and your partner
 //!     (Jason/Lucia) when `Protect Partner` is enabled.
 //!   - Smoothly locks the hostage directly in front of the player (`~0.68m` forward offset),
 //!     matching player facing yaw, clearing combat/flee tasks, and applying a terrified
 //!     hands-up procedural RAGE9 `crSkeleton` posture + `FacialController` expression.
-//!   - Pressing `Alt+H` (or the controller bind / menu row) again releases them cleanly
+//!   - Pressing `2` (or the controller bind / menu row) again releases them cleanly
 //!     and sends them fleeing in panic (`Ped::flee_from`).
 //! - **Shoot at Enemies While Holding Hostage**:
 //!   - Full native firearm aiming and shooting over the hostage's shoulder (hostage shifts
@@ -18,10 +18,10 @@
 //!   - **Human Shield Damage Absorption** (toggleable, default On): reduces incoming frontal
 //!     bullet damage to the player, transfers a share of incoming hits onto the hostage's
 //!     health, and makes nearby cops/hostiles briefly hesitate.
-//! - **Throw / Shove Hostage (`throw_hostage`, default `Alt+J` | Controller: `L1/LB + Circle/B` or `D-Pad Left`)**:
+//! - **Throw / Shove Hostage (`throw_hostage`, default `3` | Controller: `L1/LB + Circle/B` or `D-Pad Left`)**:
 //!   - Releases the hostage and launches them forward along the camera/facing direction with
 //!     a crisp shove velocity impulse + physics force (`Normal` / `Strong` / `Light` presets).
-//! - **Execute / Shoot Hostage (`execute_hostage`, default `Alt+X` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
+//! - **Execute / Shoot Hostage (`execute_hostage`, default `4` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
 //!   - Fires a point-blank shot into the held hostage via GTA VI's verified
 //!     `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` native (with lethal fallback) and
 //!     releases them cleanly.
@@ -68,10 +68,12 @@ use viper_rt::math;
 #[cfg(not(test))]
 use viper_rt::sys;
 
+mod hotkeys;
+
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.1";
+const MOD_VERSION: &str = "0.1.2";
 
 // GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
 // so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
@@ -92,9 +94,10 @@ const CTRL_CHARACTER_WHEEL: Control = Control::named("INPUT_CHARACTER_WHEEL");
 const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");
 
 // Default hotkeys seeded into `mods/viper_hostage_shield.toml` under `[keys]`.
-const DEFAULT_KEY_GRAB: &str = "Alt+H";
-const DEFAULT_KEY_THROW: &str = "Alt+J";
-const DEFAULT_KEY_EXECUTE: &str = "Alt+X";
+// Default hotkeys: plain digit-row keys (see `hotkeys`). Were Alt+H / Alt+J / Alt+X before 0.1.2.
+const DEFAULT_KEY_GRAB: &str = "2";
+const DEFAULT_KEY_THROW: &str = "3";
+const DEFAULT_KEY_EXECUTE: &str = "4";
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes (`player_story000_01` = Jason, `player_story000_00` = Lucia).
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -722,8 +725,8 @@ impl HostageStateMachine {
 // VIper Launcher Key Bindings TOML seeding (`mods/viper_hostage_shield.toml`)
 // ---------------------------------------------------------------------------
 
-/// Seeds missing `[keys]` entries (`grab_hostage = "Alt+H"`, `throw_hostage = "Alt+J"`,
-/// `execute_hostage = "Alt+X"`) into `mods/viper_hostage_shield.toml`.
+/// Seeds missing `[keys]` entries (`grab_hostage = "2"`, `throw_hostage = "3"`,
+/// `execute_hostage = "4"`) into `mods/viper_hostage_shield.toml`.
 /// Never overwrites existing user bindings or `[mod]` settings.
 fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     let (mut cfg, _) = Config::parse(existing);
@@ -1063,7 +1066,25 @@ struct SavedHostageOverrides {
     player_bullet_mult: Option<f32>,
 }
 
+/// The hotkeys as the player reads them (their bindings, else the defaults).
+struct KeyNames {
+    grab: String,
+    throw: String,
+    execute: String,
+}
+
+impl Default for KeyNames {
+    fn default() -> Self {
+        Self {
+            grab: String::from(DEFAULT_KEY_GRAB),
+            throw: String::from(DEFAULT_KEY_THROW),
+            execute: String::from(DEFAULT_KEY_EXECUTE),
+        }
+    }
+}
+
 struct ModState {
+    keys: KeyNames,
     config: HostageConfig,
     sm: HostageStateMachine,
     pad_poll: ControllerPollState,
@@ -1084,6 +1105,7 @@ impl ModState {
         facial.enabled = true;
         facial.set_preset(FacialPreset::Surprised);
         Self {
+            keys: KeyNames::default(),
             config: HostageConfig::default(),
             sm: HostageStateMachine::default(),
             pad_poll: ControllerPollState::default(),
@@ -1367,16 +1389,20 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
     let preset = state.borrow().config.controller_preset;
-    let msg = match preset {
-        ControllerPreset::LbFace => {
-            "Holding hostage! Throw: Alt+J / L1+O/B | Execute: Alt+X / L1+Sq/X | Release: Alt+H / L1+Tri/Y"
+    let msg = {
+        let st = state.borrow();
+        let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
+        match preset {
+            ControllerPreset::LbFace => {
+                format!("Holding hostage! Throw: {j} / L1+O/B | Execute: {x} / L1+Sq/X | Release: {h} / L1+Tri/Y")
+            }
+            ControllerPreset::Dpad => {
+                format!("Holding hostage! Throw: {j} / D-Left | Execute: {x} / D-Down | Release: {h} / D-Right")
+            }
+            ControllerPreset::Off => format!("Holding hostage! {j}: Throw | {x}: Execute | {h}: Release"),
         }
-        ControllerPreset::Dpad => {
-            "Holding hostage! Throw: Alt+J / D-Left | Execute: Alt+X / D-Down | Release: Alt+H / D-Right"
-        }
-        ControllerPreset::Off => "Holding hostage! Alt+J: Throw | Alt+X: Execute | Alt+H: Release",
     };
-    let _ = g.notify(msg);
+    let _ = g.notify(&msg);
     viper::log!("hostage-shield v{MOD_VERSION}: grabbed hostage addr={addr:#x}");
 
     ensure_tick_loop(g, state);
@@ -1866,19 +1892,20 @@ impl HostageMenu {
         let holding = st.sm.is_holding();
 
         let status_val = st.sm.status_label();
+        let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
         let grab_label = match (holding, cfg.controller_preset.grab_hint()) {
-            (true, Some(pad)) => format!("Release Hostage (Alt+H / {pad})"),
-            (true, None) => String::from("Release Hostage (Alt+H)"),
-            (false, Some(pad)) => format!("Grab Hostage (Alt+H / {pad})"),
-            (false, None) => String::from("Grab Hostage (Alt+H)"),
+            (true, Some(pad)) => format!("Release Hostage ({h} / {pad})"),
+            (true, None) => format!("Release Hostage ({h})"),
+            (false, Some(pad)) => format!("Grab Hostage ({h} / {pad})"),
+            (false, None) => format!("Grab Hostage ({h})"),
         };
         let throw_label = match cfg.controller_preset.throw_hint() {
-            Some(pad) => format!("Throw Hostage (Alt+J / {pad})"),
-            None => String::from("Throw Hostage (Alt+J)"),
+            Some(pad) => format!("Throw Hostage ({j} / {pad})"),
+            None => format!("Throw Hostage ({j})"),
         };
         let execute_label = match cfg.controller_preset.execute_hint() {
-            Some(pad) => format!("Execute Hostage (Alt+X / {pad})"),
-            None => String::from("Execute Hostage (Alt+X)"),
+            Some(pad) => format!("Execute Hostage ({x} / {pad})"),
+            None => format!("Execute Hostage ({x})"),
         };
         let controller_desc = match cfg.controller_preset {
             ControllerPreset::LbFace => {
@@ -2004,22 +2031,33 @@ fn register(m: &mut Mod) {
     // Standardized Mod Menu (auto-assigned free F5–F12 key by VIper Launcher).
     m.mod_menu(HostageMenu::new(Rc::clone(&state)));
 
-    // Dedicated rebindable hotkeys (auto-seeded into `mods/viper_hostage_shield.toml`).
+    // Dedicated rebindable hotkeys (auto-seeded into `mods/viper_hostage_shield.toml`). The
+    // one-time move off the old Alt+H / Alt+J / Alt+X defaults runs first, so a moved key works
+    // from this start on.
+    let keys = hotkeys::load_and_migrate();
+    {
+        let label = |a: &str, d: &str| hotkeys::key_label(hotkeys::key_now(m, keys.as_ref(), a), d);
+        state.borrow_mut().keys = KeyNames {
+            grab: label("grab_hostage", DEFAULT_KEY_GRAB),
+            throw: label("throw_hostage", DEFAULT_KEY_THROW),
+            execute: label("execute_hostage", DEFAULT_KEY_EXECUTE),
+        };
+    }
     {
         let st = Rc::clone(&state);
-        m.action("grab_hostage", Chord::new(Key::H).alt(), move |g| {
+        hotkeys::action_now(m, keys.as_ref(), "grab_hostage", Chord::new(Key::D2), move |g| {
             action_grab_or_release(g, &st)
         });
     }
     {
         let st = Rc::clone(&state);
-        m.action("throw_hostage", Chord::new(Key::J).alt(), move |g| {
+        hotkeys::action_now(m, keys.as_ref(), "throw_hostage", Chord::new(Key::D3), move |g| {
             action_throw_hostage(g, &st)
         });
     }
     {
         let st = Rc::clone(&state);
-        m.action("execute_hostage", Chord::new(Key::X).alt(), move |g| {
+        hotkeys::action_now(m, keys.as_ref(), "execute_hostage", Chord::new(Key::D4), move |g| {
             action_execute_hostage(g, &st)
         });
     }
@@ -2033,8 +2071,12 @@ fn register(m: &mut Mod) {
             st.borrow_mut().load_store(g);
             ensure_tick_loop(g, &st);
             let preset = st.borrow().config.controller_preset.label();
+            let k = &st.borrow().keys;
             viper::log!(
-                "hostage-shield v{MOD_VERSION}: ready (Alt+H grab/release, Alt+J throw, Alt+X execute; controller={preset})"
+                "hostage-shield v{MOD_VERSION}: ready ({} grab/release, {} throw, {} execute; controller={preset})",
+                k.grab,
+                k.throw,
+                k.execute
             );
             Ok(())
         });
@@ -2236,9 +2278,9 @@ mod tests {
         // Fresh empty file seeds all 3 hotkeys.
         let seeded = seed_missing_keybindings_toml("").expect("should seed fresh file");
         let (cfg, _) = Config::parse(&seeded);
-        assert_eq!(cfg.get("keys.grab_hostage"), Some("Alt+H"));
-        assert_eq!(cfg.get("keys.throw_hostage"), Some("Alt+J"));
-        assert_eq!(cfg.get("keys.execute_hostage"), Some("Alt+X"));
+        assert_eq!(cfg.get("keys.grab_hostage"), Some("2"));
+        assert_eq!(cfg.get("keys.throw_hostage"), Some("3"));
+        assert_eq!(cfg.get("keys.execute_hostage"), Some("4"));
 
         // Re-running on already seeded file is a no-op.
         assert!(seed_missing_keybindings_toml(&seeded).is_none());
@@ -2249,8 +2291,8 @@ mod tests {
         let (cfg2, _) = Config::parse(&updated);
         assert_eq!(cfg2.get("keys.menu"), Some("F7"));
         assert_eq!(cfg2.get("keys.grab_hostage"), Some("Ctrl+G"));
-        assert_eq!(cfg2.get("keys.throw_hostage"), Some("Alt+J"));
-        assert_eq!(cfg2.get("keys.execute_hostage"), Some("Alt+X"));
+        assert_eq!(cfg2.get("keys.throw_hostage"), Some(DEFAULT_KEY_THROW));
+        assert_eq!(cfg2.get("keys.execute_hostage"), Some(DEFAULT_KEY_EXECUTE));
         assert_eq!(cfg2.get("mod.foo"), Some("bar"));
     }
 

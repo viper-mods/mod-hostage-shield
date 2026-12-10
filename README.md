@@ -1,6 +1,6 @@
 # Hostage Shield (Grab, Throw & Shoot)
 
-Grab any nearby NPC as a human shield anywhere in freeroam (Alt+H or L1/LB + Triangle/Y on PS5/Xbox controllers), aim and shoot at enemies/cops while holding them (with human-shield bullet absorption and enemy hesitation), shove/throw them forward (Alt+J or L1/LB + Circle/B), or execute them point-blank (Alt+X or L1/LB + Square/X). Includes D-Pad controller preset and VIper Launcher Key Bindings integration.
+Grab any nearby NPC as a human shield anywhere in freeroam (2 or L1/LB + Triangle/Y on PS5/Xbox controllers), aim and shoot at enemies/cops while holding them (with human-shield bullet absorption and enemy hesitation), shove/throw them forward (3 or L1/LB + Circle/B), or execute them point-blank (4 or L1/LB + Square/X). Includes D-Pad controller preset and VIper Launcher Key Bindings integration.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
