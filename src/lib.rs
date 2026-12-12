@@ -10,7 +10,7 @@
 //!   - Attaches the hostage to the player once (`ATTACH_ENTITY_TO_ENTITY`, close in front and a
 //!     little left), puts them in the player's relationship group while held (no fleeing from the
 //!     player's gun, no fighting back), and gives them a frightened `FacialController` expression.
-//!     A broken hold (melee, the game) is attached again; nothing is teleported per frame.
+//!     The hostage keeps one task while held (no re-attaching or task restarts); nothing is teleported per frame.
 //!   - Pressing `2` (or the controller bind / menu row) again releases them cleanly
 //!     and sends them fleeing in panic (`Ped::flee_from`).
 //! - **Shoot at Enemies While Holding Hostage**:
@@ -74,7 +74,7 @@ mod hotkeys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.7";
+const MOD_VERSION: &str = "0.1.9";
 
 // GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
 // so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
@@ -152,11 +152,12 @@ const TICK_INTERVAL_MS: u64 = 16;
 const POST_ACTION_COOLDOWN_MS: u64 = 350;
 const CONTROLLER_DEBOUNCE_MS: u64 = 250;
 const CHORD_SUPPRESS_TAIL_MS: u64 = 220;
-// The hostage counts as out of the hold this far (m, horizontal) from where the hold puts them.
-const HOLD_BROKEN_M: f32 = 0.6;
-// How often the hold is checked (and repaired when broken). Tasks are never cleared on a timer:
-// that restarted the hostage's animation every time (the flicker).
-const TASK_REFRESH_INTERVAL_MS: u64 = 1000;
+// The hostage has really left the hold (something detached them) this far (m) from the player.
+// The attached hostage's root does not sit at the attach offset (measured 0.67-0.71 m from the
+// offset point while still attached), so the hold is never judged by its offset.
+const HOLD_LOST_M: f32 = 2.0;
+// How often the hold is checked.
+const HOLD_CHECK_INTERVAL_MS: u64 = 1000;
 const MENU_REFRESH_MS: u64 = 250;
 
 // Grab range presets (meters).
@@ -1046,7 +1047,7 @@ struct ModState {
     saved_overrides: Option<SavedHostageOverrides>,
     facial: FacialController,
     last_player_hp: Option<f32>,
-    last_task_refresh_ms: u64,
+    last_hold_check_ms: u64,
     last_hesitation_scan_ms: u64,
     hesitated_peds: BTreeMap<(usize, u32), u64>,
 }
@@ -1067,7 +1068,7 @@ impl ModState {
             saved_overrides: None,
             facial,
             last_player_hp: None,
-            last_task_refresh_ms: 0,
+            last_hold_check_ms: 0,
             last_hesitation_scan_ms: 0,
             hesitated_peds: BTreeMap::new(),
         }
@@ -1121,10 +1122,6 @@ fn find_live_ped<'g>(g: &'g Game<'g>, addr: usize, slot: u32) -> Option<Ped<'g>>
         }
     }
     None
-}
-
-fn my_pos_now(me: &Ped<'_>) -> Vec3 {
-    me.position().unwrap_or(Vec3::ZERO)
 }
 
 fn is_player_in_water(g: &Game<'_>, pos: Vec3) -> bool {
@@ -1335,7 +1332,7 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
             hostage_was_hostile,
         });
         st.last_player_hp = me.entity().health().ok().map(|(hp, _)| hp);
-        st.last_task_refresh_ms = now;
+        st.last_hold_check_ms = now;
         st.last_hesitation_scan_ms = 0;
         st.hesitated_peds.clear();
         st.facial.enabled = true;
@@ -1750,32 +1747,31 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
 
-    // 1. The hostage rides the player (attached at grab); nothing to move here.
-    // 2. Keep them pacified: only when they have started to flee or fight, give them the hold task
-    //    again (no clear_tasks on a timer: that restarted their animation, the flicker).
     let elapsed_s = now.saturating_sub(grabbed_ms) as f32 * 0.001;
-    let should_check_tasks = {
+
+    // 1. The hostage rides the player (attached once at grab) and keeps the one task given then.
+    //    Nothing re-attaches them or gives them a task again: up to 0.1.8 a distance check that
+    //    misjudged the attached hostage as "out of the hold" re-attached them and restarted their
+    //    task every second, which looked like the hostage fighting their way out.
+    // 2. If something really took them out of the hold (far from the player), let them go.
+    let should_check = {
         let mut st = state.borrow_mut();
-        if now.saturating_sub(st.last_task_refresh_ms) >= TASK_REFRESH_INTERVAL_MS {
-            st.last_task_refresh_ms = now;
+        if now.saturating_sub(st.last_hold_check_ms) >= HOLD_CHECK_INTERVAL_MS {
+            st.last_hold_check_ms = now;
             true
         } else {
             false
         }
     };
-    if should_check_tasks {
-        // Still where the hold puts them? If something broke the attachment (a melee move, a
-        // vehicle, the game itself), attach them again; and keep them on the hold task.
-        let expected = compute_hostage_anchor(my_pos_now(&me), me.heading().unwrap_or(0.0), HOSTAGE_HOLD_OFFSET.y, HOSTAGE_HOLD_OFFSET.x, 0.0);
-        let off = hostage.position().map(|p| Vec3::new(p.x - expected.x, p.y - expected.y, 0.0).length()).unwrap_or(0.0);
-        if off > HOLD_BROKEN_M {
-            if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
-                let mut st = state.borrow_mut();
-                st.natives.set_collision(hh, false);
-                st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
-            }
-            let _ = hostage.stand_still(None);
-            viper::log!("hostage-shield v{MOD_VERSION}: hold broken ({off:.2} m off); attached again");
+    if should_check {
+        let away = match (hostage.position(), me.position()) {
+            (Ok(h), Ok(m)) => h.distance(m),
+            _ => 0.0,
+        };
+        if away > HOLD_LOST_M {
+            viper::log!("hostage-shield v{MOD_VERSION}: hostage left the hold ({away:.2} m away); released");
+            release_hostage_internal(g, state, false, Some("The hostage broke free."));
+            return Ok(Flow::Continue);
         }
     }
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.9
+
+- **Fixed: the hostage no longer fights out of the hold.** Up to 0.1.8 a check that misjudged where
+  an attached hostage stands (they sit about 0.7 m from the point it compared against) decided the
+  hold was broken about once a second, attached the hostage again and restarted their task, which
+  looked like them struggling free. The hostage is now attached once and keeps their task;
+  measured in game, they stay 0.42-0.48 m in front of you, turned with you, while you walk.
+- If something really takes the hostage out of your hold (more than 2 m away), they are let go
+  with "The hostage broke free." instead of being pulled back.
+- Known limits: Jason's arm is not around the hostage's neck yet (the game has no grab-hold
+  animation a mod can start yet), and the hostage still plays the game's own frightened reaction.
+
 ## v0.1.8
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
