@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-hostage-shield"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "viper",
  "viper-rt",

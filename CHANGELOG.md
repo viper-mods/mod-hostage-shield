@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.12
+
+- **Fixed: automatically releases the hostage cleanly when mounting or entering any vehicle, bike, or scooter.** Previously, climbing onto a parked scooter/motorcycle or starting a vehicle-entry animation could keep the hostage attached to Jason's/Lucia's side until seating finished. The mod now detects vehicle entry immediately across `PED_COMPONENT_71` (`PED_VEHCOMP_ENTERING_VEHICLE` / `PED_VEHCOMP_PENDING_SEAT` / `PED_VEHCOMP_IN_VEHICLE`), `TaskKind::ENTER_VEHICLE` / `TaskKind::LEAVE_VEHICLE`, `Ped::vehicle()`, and pressing Enter Vehicle (`F` / `Triangle` / `Y` without `L1/LB`) beside a nearby vehicle, cleanly releasing the hostage before you mount.
+
 ## v0.1.11
 
 - **New: Disarm Hostage on Grab (enabled by default, toggleable in menu).** Grabbing an armed NPC or police officer immediately drops their held weapon and strips any holstered backup weapons from their inventory, keeping them disarmed throughout the hold and even if they later break free so police cannot pull a gun on you during or after a grab.

@@ -144,6 +144,7 @@ const HOSTAGE_FORWARD_OFFSET_M: f32 = 0.68;
 const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.10, 0.36, 0.0);
 const WATER_SURFACE_MARGIN_M: f32 = 0.35;
 const PLAYER_RAGDOLL_FALL_VEL_Z: f32 = -6.5;
+const NEARBY_VEHICLE_ENTER_RADIUS_M: f32 = 3.2;
 
 // Human shield damage absorption & cop hesitation tuning.
 const SHIELD_PLAYER_BULLET_MULT: f32 = 0.40;
@@ -1424,29 +1425,189 @@ fn is_player_in_water(g: &Game<'_>, pos: Vec3) -> bool {
         .is_some_and(|wz| pos.z <= wz + WATER_SURFACE_MARGIN_M)
 }
 
-fn is_player_able_to_hold(g: &Game<'_>, me: &Ped<'_>) -> bool {
-    if g.cutscene_active() {
+/// Reason why the player cannot currently hold or grab a hostage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldBlockReason {
+    Cutscene,
+    NotAlive,
+    InOrEnteringVehicle,
+    InWater,
+    Falling,
+}
+
+/// Pure, testable snapshot of player state relevant to grabbing or continuing to hold a hostage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlayerHoldSnapshot {
+    cutscene_active: bool,
+    is_alive: bool,
+    in_vehicle: bool,
+    entering_vehicle_task: bool,
+    leaving_vehicle_task: bool,
+    pending_seat_transition: bool,
+    enter_input_near_vehicle: bool,
+    in_water: bool,
+    vel_z: f32,
+}
+
+/// Evaluates whether the player is able to grab or continue holding a hostage.
+/// Returns `None` when eligible, or `Some(HoldBlockReason)` when the hold must be blocked/released.
+fn check_player_hold_eligibility(s: PlayerHoldSnapshot) -> Option<HoldBlockReason> {
+    if s.cutscene_active {
+        return Some(HoldBlockReason::Cutscene);
+    }
+    if !s.is_alive {
+        return Some(HoldBlockReason::NotAlive);
+    }
+    if s.in_vehicle
+        || s.entering_vehicle_task
+        || s.leaving_vehicle_task
+        || s.pending_seat_transition
+        || s.enter_input_near_vehicle
+    {
+        return Some(HoldBlockReason::InOrEnteringVehicle);
+    }
+    if s.in_water {
+        return Some(HoldBlockReason::InWater);
+    }
+    if s.vel_z.is_finite() && s.vel_z < PLAYER_RAGDOLL_FALL_VEL_Z {
+        return Some(HoldBlockReason::Falling);
+    }
+    None
+}
+
+/// Verified GTA VI 1.0.2.1 `PED_COMPONENT_71` (`PedVehicleComponent`) offsets for vehicle entry:
+/// - `PED_VEHCOMP_FLAGS` (`+0x10`) bit 11 (`0x0800`): ped is entering / mounting any vehicle,
+///   bike, or scooter (checked at RVAs `0x04BE55C7`, `0x04BEC58A`, and `0x04BFCB70`).
+/// - `PED_VEHCOMP_ENTERING_PTR` (`+0x8E8`): `CVehicle*` being entered when bit 11 is set.
+const PED_VEHCOMP_ENTERING_VEHICLE: u32 = 0x0000_0800;
+const PED_VEHCOMP_ENTERING_PTR: usize = 0x8E8;
+
+/// Pure check on `PedVehicleComponent` (`PED_COMPONENT_71`) raw fields: returns `true` when the
+/// ped is seated in a vehicle (`flags & 0x20`), actively entering/mounting any car/bike/scooter
+/// (`flags & 0x800` with non-null entering pointer), or in a pending seat transition
+/// (`pending_seat != u32::MAX`).
+fn ped_vehcomp_is_in_or_entering(flags: u32, entering_ptr: usize, pending_seat: u32) -> bool {
+    let seated = (flags & viper_rt::layout::game::PED_VEHCOMP_IN_VEHICLE) != 0;
+    let entering = (flags & PED_VEHCOMP_ENTERING_VEHICLE) != 0 && entering_ptr != 0;
+    let pending = pending_seat != u32::MAX;
+    seated || entering || pending
+}
+
+/// Reads GTA VI 1.0.2.1's `PED_COMPONENT_71` (`PedVehicleComponent`) to detect an active vehicle
+/// entry (`flags & 0x800` + `+0x8E8 != 0`), seat transition (`+0x910 != u32::MAX`), or seated
+/// state (`flags & 0x20`) — catching player-initiated `F` / `Triangle` / `Y` mounts onto scooters,
+/// bikes, and cars on the very first frame before seating finishes.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn ped_has_pending_seat_transition(ped: &Ped<'_>) -> bool {
+    use viper_rt::engine;
+    use viper_rt::layout::game as gl;
+
+    let ptr = ped.entity().address();
+    if ptr == 0 {
         return false;
     }
-    if !me.is_alive() || me.death_state().unwrap_or(DeathState::Alive) != DeathState::Alive {
-        return false;
-    }
-    if me.vehicle().ok().flatten().is_some() {
-        return false;
-    }
-    let Ok(pos) = me.position() else {
-        return false;
-    };
-    if is_player_in_water(g, pos) {
-        return false;
-    }
-    // Guard against sudden fall / ragdoll tumble.
-    if let Ok(vel) = me.velocity() {
-        if vel.z < PLAYER_RAGDOLL_FALL_VEL_Z {
+    // SAFETY: `ped` is a live player/NPC `CPed` from `Game`; `PED_COMPONENT_71` is a verified
+    // GTA VI 1.0.2.1 read-only component lookup that returns 0 when absent.
+    unsafe {
+        let id = engine::entity_id(ptr);
+        let comp_fn: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(gl::PED_COMPONENT_71.rva));
+        let vc = comp_fn(id);
+        if vc == 0 {
             return false;
         }
+        let flags = engine::rd::<u32>(vc + gl::PED_VEHCOMP_FLAGS);
+        let entering_ptr = engine::rd::<usize>(vc + PED_VEHCOMP_ENTERING_PTR);
+        let pending_seat = engine::rd::<u32>(vc + gl::PED_VEHCOMP_PENDING_SEAT);
+        ped_vehcomp_is_in_or_entering(flags, entering_ptr, pending_seat)
     }
-    true
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+fn ped_has_pending_seat_transition(_ped: &Ped<'_>) -> bool {
+    false
+}
+
+fn is_ped_in_or_entering_vehicle(g: &Game<'_>, ped: &Ped<'_>) -> bool {
+    if ped.vehicle().ok().flatten().is_some() {
+        return true;
+    }
+    if ped
+        .task_of(TaskKind::ENTER_VEHICLE)
+        .is_ok_and(|t| t.status(g).is_active())
+    {
+        return true;
+    }
+    if ped
+        .task_of(TaskKind::LEAVE_VEHICLE)
+        .is_ok_and(|t| t.status(g).is_active())
+    {
+        return true;
+    }
+    ped_has_pending_seat_transition(ped)
+}
+
+fn has_nearby_vehicle(g: &Game<'_>, pos: Vec3, max_dist_m: f32) -> bool {
+    for veh in g.vehicles() {
+        if veh
+            .position()
+            .is_ok_and(|vp| pos.distance(vp) <= max_dist_m)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn player_hold_block_reason(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    check_enter_input: bool,
+) -> Option<HoldBlockReason> {
+    let alive = me.is_alive() && me.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive;
+    let in_vehicle = me.vehicle().ok().flatten().is_some();
+    let entering_vehicle_task = me
+        .task_of(TaskKind::ENTER_VEHICLE)
+        .is_ok_and(|t| t.status(g).is_active());
+    let leaving_vehicle_task = me
+        .task_of(TaskKind::LEAVE_VEHICLE)
+        .is_ok_and(|t| t.status(g).is_active());
+    let pending_seat_transition = ped_has_pending_seat_transition(me);
+    let pos = me.position().ok();
+    let in_water = pos.is_none_or(|p| is_player_in_water(g, p));
+    let vel_z = me.velocity().map(|v| v.z).unwrap_or(0.0);
+
+    // If the player presses Enter Vehicle (`F` / `Triangle` / `Y`) without `L1/LB` while standing
+    // right next to a car, motorcycle, or scooter, release on that very frame before GTA VI starts
+    // the walk-up / mount animation.
+    let enter_input_near_vehicle = if check_enter_input && !viper::host::any_menu_blocking() {
+        let enter_pressed = controls::pressed(g, controls::ENTER);
+        let lb_held = controls::pressed(g, CTRL_LB_HELD)
+            || controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
+            || controls::pressed(g, CTRL_SELECT_WEAPON)
+            || controls::pressed(g, CTRL_FRONTEND_LB);
+        enter_pressed
+            && !lb_held
+            && pos.is_some_and(|p| has_nearby_vehicle(g, p, NEARBY_VEHICLE_ENTER_RADIUS_M))
+    } else {
+        false
+    };
+
+    check_player_hold_eligibility(PlayerHoldSnapshot {
+        cutscene_active: g.cutscene_active(),
+        is_alive: alive,
+        in_vehicle,
+        entering_vehicle_task,
+        leaving_vehicle_task,
+        pending_seat_transition,
+        enter_input_near_vehicle,
+        in_water,
+        vel_z,
+    })
+}
+
+fn is_player_able_to_hold(g: &Game<'_>, me: &Ped<'_>) -> bool {
+    player_hold_block_reason(g, me, false).is_none()
 }
 
 fn find_closest_grabbable_ped<'g>(
@@ -2111,8 +2272,15 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     };
 
-    if !is_player_able_to_hold(g, &me) {
-        release_hostage_internal(g, state, true, Some("Hostage escaped!"));
+    if let Some(reason) = player_hold_block_reason(g, &me, true) {
+        if reason == HoldBlockReason::InOrEnteringVehicle {
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: auto-released hostage (player entering/in vehicle)"
+            );
+            release_hostage_internal(g, state, true, Some("Hostage released."));
+        } else {
+            release_hostage_internal(g, state, true, Some("Hostage escaped!"));
+        }
         return Ok(Flow::Continue);
     }
 
@@ -2122,7 +2290,7 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     };
 
     if hostage.death_state().unwrap_or(DeathState::Alive) != DeathState::Alive
-        || hostage.vehicle().ok().flatten().is_some()
+        || is_ped_in_or_entering_vehicle(g, &hostage)
     {
         release_hostage_internal(g, state, false, Some("Hostage is down."));
         return Ok(Flow::Continue);
@@ -3349,5 +3517,118 @@ mod tests {
             EscapeOutcome::Hold
         );
         assert!(approx(r.struggle, HARD_TUG_STRUGGLE_SPIKE * 2.0, 1e-4));
+    }
+
+    #[test]
+    fn player_hold_eligibility_blocks_entering_leaving_or_seated_in_any_vehicle() {
+        let on_foot = PlayerHoldSnapshot {
+            cutscene_active: false,
+            is_alive: true,
+            in_vehicle: false,
+            entering_vehicle_task: false,
+            leaving_vehicle_task: false,
+            pending_seat_transition: false,
+            enter_input_near_vehicle: false,
+            in_water: false,
+            vel_z: 0.0,
+        };
+        assert_eq!(check_player_hold_eligibility(on_foot), None);
+
+        // Pressing Enter Vehicle (`F`/`Triangle`/`Y`) beside a parked scooter/bike/car -> releases immediately.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                enter_input_near_vehicle: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InOrEnteringVehicle)
+        );
+
+        // Seated in any car/bike/scooter -> blocked & auto-releases.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                in_vehicle: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InOrEnteringVehicle)
+        );
+        // Starting to enter / mount a scooter or car (`TaskKind::ENTER_VEHICLE`) -> releases immediately.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                entering_vehicle_task: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InOrEnteringVehicle)
+        );
+        // Active seat transition (`PED_VEHCOMP_PENDING_SEAT`) -> releases immediately.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                pending_seat_transition: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InOrEnteringVehicle)
+        );
+        // Exiting / dismounting a vehicle -> blocked.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                leaving_vehicle_task: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InOrEnteringVehicle)
+        );
+        // Other safety guards still report their distinct reasons.
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                cutscene_active: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::Cutscene)
+        );
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                is_alive: false,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::NotAlive)
+        );
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                in_water: true,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::InWater)
+        );
+        assert_eq!(
+            check_player_hold_eligibility(PlayerHoldSnapshot {
+                vel_z: -8.0,
+                ..on_foot
+            }),
+            Some(HoldBlockReason::Falling)
+        );
+    }
+
+    #[test]
+    fn ped_vehcomp_flags_detect_entering_seated_and_pending_seat() {
+        // On foot: flags=0, entering_ptr=0, pending_seat=u32::MAX -> false.
+        assert!(!ped_vehcomp_is_in_or_entering(0, 0, u32::MAX));
+        // Entering bit set without a vehicle pointer -> still false (guards stale flag).
+        assert!(!ped_vehcomp_is_in_or_entering(
+            PED_VEHCOMP_ENTERING_VEHICLE,
+            0,
+            u32::MAX
+        ));
+        // Entering bit set WITH a live entering vehicle pointer -> true immediately!
+        assert!(ped_vehcomp_is_in_or_entering(
+            PED_VEHCOMP_ENTERING_VEHICLE,
+            0x7FF0_1234_0000,
+            u32::MAX
+        ));
+        // Seated flag (bit 5 = 0x20) -> true.
+        assert!(ped_vehcomp_is_in_or_entering(
+            viper_rt::layout::game::PED_VEHCOMP_IN_VEHICLE,
+            0,
+            u32::MAX
+        ));
+        // Pending seat transition (e.g. driver seat 0) -> true.
+        assert!(ped_vehcomp_is_in_or_entering(0, 0, 0));
     }
 }
