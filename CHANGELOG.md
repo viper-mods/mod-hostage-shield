@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.10
+
+- **Fixed: hostage stays completely locked in the hold (no more twitching, reacting, or fighting out).** Resolves GTA VI's native `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS` (`0xCA1DD9726ADFE8A4`) and `CLEAR_PED_EVENTS` (`0x38CE207FD2689242`) to suppress ambient shocking, flee, and combat events in task tree slot 2 while held, then re-enables events cleanly on release/throw/execute so the hostage flees normally when let go.
+- **Fixed: Jason's / Lucia's left arm now wraps around the hostage's neck and upper chest.** Adds a frame-synchronized `crSkeleton_UpdateObjects` detour with analytical 2-bone left-arm IK (plus full descendant roll/wrist/finger propagation) tracking the hostage's live neck and collarbone — zero flicker, zero arm stretching, and right arm stays completely free for aiming and shooting. Tightened hold offset to `(-0.10, 0.36, 0.0)` for a snug shoulder hold.
+- Fixed version banner logging to always match `Cargo.toml` (`env!("CARGO_PKG_VERSION")`).
+
 ## v0.1.9
 
 - **Fixed: the hostage no longer fights out of the hold.** Up to 0.1.8 a check that misjudged where

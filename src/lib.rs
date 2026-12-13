@@ -69,12 +69,13 @@ use viper_rt::math;
 #[cfg(not(test))]
 use viper_rt::sys;
 
+mod arm_ik;
 mod hotkeys;
 
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.9";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // GTA VI native gameplay / frontend pad controls (used alongside `viper::pad::read_game_pad`
 // so Darner, LARP, DS4Windows, Steam Input, and raw USB/Bluetooth PS5 & Xbox pads all work).
@@ -116,6 +117,11 @@ const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
 const HASH_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7;
 const HASH_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629;
 const HASH_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+// Verified GTA VI 1.0.2.1 event-suppression natives:
+// - `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS` (RVA 0x03C1_5A50 -> `*(u8*)(PedComp26 + 0xD48) |= 1`)
+// - `CLEAR_PED_EVENTS` (RVA 0x04BC_7B60 -> `*(u32*)(PedComp26 + 0xD98) = 0`)
+const HASH_SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0xCA1D_D972_6ADF_E8A4;
+const HASH_CLEAR_PED_EVENTS: u64 = 0x38CE_207F_D268_9242;
 
 // Verified GTA VI 1.0.2.1 frontend audio hashes.
 const MENU_SOUNDS: u32 = 0xC39B_8368;
@@ -133,8 +139,9 @@ const REL_DISLIKE: u32 = 4;
 // Hostage positioning & physics constants.
 const HOSTAGE_FORWARD_OFFSET_M: f32 = 0.68;
 // Where the hostage rides on the player while held (player space: right, forward, up), attached once:
-// close in front and a little to the left, so the player aims past their right shoulder.
-const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.12, 0.42, 0.0);
+// snug in front and slightly left so Jason's left arm wraps across their neck/chest while his right
+// hand aims cleanly past their right shoulder.
+const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.10, 0.36, 0.0);
 const WATER_SURFACE_MARGIN_M: f32 = 0.35;
 const PLAYER_RAGDOLL_FALL_VEL_Z: f32 = -6.5;
 
@@ -560,17 +567,16 @@ fn compute_throw_velocity(look_dir: Vec3, player_vel: Vec3, power: ThrowPower) -
     Vec3::new(vx, vy, vz)
 }
 
-/// `no_std`-compatible positive square root via Newton-Raphson (accurate to `f32` precision).
+/// `no_std`-compatible positive square root via IEEE-754 seed + Newton-Raphson (full `f32` precision).
 fn f32_sqrt_approx(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
-    let mut g = if x >= 1.0 { x * 0.5 } else { 1.0 };
-    let mut i = 0;
-    while i < 8 {
-        g = 0.5 * (g + x / g);
-        i += 1;
-    }
+    let mut g = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
     g
 }
 
@@ -800,6 +806,8 @@ struct Natives {
     attach: Option<usize>,
     detach: Option<usize>,
     collision: Option<usize>,
+    block_events: Option<usize>,
+    clear_events: Option<usize>,
 }
 
 impl Natives {
@@ -811,6 +819,8 @@ impl Natives {
             attach: None,
             detach: None,
             collision: None,
+            block_events: None,
+            clear_events: None,
         }
     }
 
@@ -831,14 +841,41 @@ impl Natives {
         self.attach = find(HASH_ATTACH_ENTITY_TO_ENTITY);
         self.detach = find(HASH_DETACH_ENTITY);
         self.collision = find(HASH_SET_ENTITY_COLLISION);
+        self.block_events = find(HASH_SET_BLOCKING_OF_NON_TEMPORARY_EVENTS);
+        self.clear_events = find(HASH_CLEAR_PED_EVENTS);
         viper::log!(
-            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={}",
+            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} block_events={} clear_events={}",
             self.shoot_ignore.is_some(),
             self.shoot_basic.is_some(),
             self.attach.is_some(),
             self.detach.is_some(),
-            self.collision.is_some()
+            self.collision.is_some(),
+            self.block_events.is_some(),
+            self.clear_events.is_some()
         );
+    }
+
+    /// `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, toggle)`: prevents ambient shocking/agitation/
+    /// flee/combat events from preempting the hostage's hold task in tree slot 2.
+    fn set_blocking_of_non_temporary_events(&mut self, ped: Handle, block: bool) {
+        self.ensure();
+        if let Some(f) = self.block_events {
+            let mut a = Args::new();
+            a.handle(ped).bool(block);
+            // SAFETY: verified GTA VI 1.0.2.1 handler (`0x03C1_5A50`, hash `0xCA1D_D972_6ADF_E8A4`).
+            unsafe { raw::invoke(f, &a, 0) };
+        }
+    }
+
+    /// `CLEAR_PED_EVENTS(ped)`: drops any queued pending reactions on the grabbed ped.
+    fn clear_ped_events(&mut self, ped: Handle) {
+        self.ensure();
+        if let Some(f) = self.clear_events {
+            let mut a = Args::new();
+            a.handle(ped);
+            // SAFETY: verified GTA VI 1.0.2.1 handler (`0x04BC_7B60`, hash `0x38CE_207F_D268_9242`).
+            unsafe { raw::invoke(f, &a, 0) };
+        }
     }
 
     /// `ATTACH_ENTITY_TO_ENTITY` (verified 14-slot layout): `child` rides `parent`'s bone at a fixed
@@ -1208,9 +1245,11 @@ fn find_closest_grabbable_ped<'g>(
 // ---------------------------------------------------------------------------
 
 fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
+    arm_ik::clear();
     if let Some(saved) = st.saved_overrides.take() {
         if let Some(h) = hostage {
             if let Ok(hh) = h.handle() {
+                st.natives.set_blocking_of_non_temporary_events(hh, false);
                 st.natives.detach(hh);
                 st.natives.set_collision(hh, true);
             }
@@ -1278,9 +1317,14 @@ fn release_hostage_internal(
 fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let is_holding = state.borrow().sm.is_holding();
     if is_holding {
+        let frames = arm_ik::applied_count();
+        let (elbow, hand) = arm_ik::last_solved_obj();
         release_hostage_internal(g, state, true, Some("Hostage released."));
         let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
-        viper::log!("hostage-shield v{MOD_VERSION}: released hostage");
+        viper::log!(
+            "hostage-shield v{MOD_VERSION}: released hostage (arm_ik_frames={frames}, elbow=[{:.2},{:.2},{:.2}], hand=[{:.2},{:.2},{:.2}])",
+            elbow[0], elbow[1], elbow[2], hand[0], hand[1], hand[2]
+        );
         return Ok(());
     }
 
@@ -1339,13 +1383,16 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         st.facial.set_preset(FacialPreset::Surprised);
     }
 
-    // Pacify the hostage once, then attach them in front of the player: from here the game carries
-    // them with the player every frame (no per-frame teleports fighting their own movement).
-    // In the player's relationship group while held: a hostage that is the player's companion
-    // neither flees from the player's gun nor fights back (a hostile ped otherwise starts the
-    // game's own melee grab on the player and breaks the hold).
+    // Pacify the hostage once, block non-temporary events (so ambient gunshots, sirens, bumps,
+    // and reactions in task tree slot 2 never hijack the hold), flush any queued events, then
+    // attach them once in front of the player.
     let _ = target.set_can_ragdoll(false);
     let _ = target.set_relationship_group(RelationshipGroup::PLAYER);
+    if let Ok(th) = target.handle() {
+        let mut st = state.borrow_mut();
+        st.natives.set_blocking_of_non_temporary_events(th, true);
+        st.natives.clear_ped_events(th);
+    }
     let _ = target.clear_tasks();
     let _ = target.stand_still(None);
     let attached = match (target.handle(), me.handle()) {
@@ -1365,6 +1412,7 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
             let _ = target.entity().set_heading(my_heading);
         }
     }
+    arm_ik::update(&me, &target, 0.0, HOSTAGE_HOLD_OFFSET, bone_world_pos);
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
     let preset = state.borrow().config.controller_preset;
@@ -1773,11 +1821,31 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             release_hostage_internal(g, state, false, Some("The hostage broke free."));
             return Ok(Flow::Continue);
         }
+        // Keep non-temporary events blocked; only intervene on tasks if combat or flee somehow
+        // preempted `stand_still` (never blindly restart tasks or re-attach).
+        if let Ok(hh) = hostage.handle() {
+            state.borrow_mut().natives.set_blocking_of_non_temporary_events(hh, true);
+        }
+        let fighting_or_fleeing = hostage
+            .task_of(TaskKind::FIGHT)
+            .is_ok_and(|t| t.status(g).is_active())
+            || hostage
+                .task_of(TaskKind::FLEE)
+                .is_ok_and(|t| t.status(g).is_active());
+        if fighting_or_fleeing {
+            if let Ok(hh) = hostage.handle() {
+                state.borrow_mut().natives.clear_ped_events(hh);
+            }
+            let _ = hostage.clear_tasks();
+            let _ = hostage.stand_still(None);
+        }
     }
 
-    // 3. Frightened face. (No body pose written into the skeleton any more: the mod's timer isn't
-    //    in step with the animation update, so a written pose alternated with the animated one
-    //    from frame to frame, and it compounded when the animation skipped a frame: the flicker.)
+    // 3. Wrap Jason's / Lucia's left arm smoothly around the hostage's neck/upper chest via the
+    //    frame-synchronized `crSkeleton_UpdateObjects` detour (zero flicker, right arm untouched).
+    arm_ik::update(&me, &hostage, elapsed_s, HOSTAGE_HOLD_OFFSET, bone_world_pos);
+
+    // 4. Frightened face on the hostage.
     {
         let mut st = state.borrow_mut();
         st.facial.pose.intensity = 0.85 + 0.15 * smooth_pulse(frac01(elapsed_s * 2.2));
@@ -2538,5 +2606,171 @@ mod tests {
         assert!(merged.dpad_right);
         assert!(!merged.face_b);
         assert!(!merged.face_x);
+    }
+
+    #[test]
+    fn arm_ik_two_bone_solver_preserves_lengths_and_pole_side() {
+        let shoulder = [-0.18, 0.0, 0.42];
+        let target = [0.02, 0.40, 0.40];
+        let pole = [-0.45, 0.25, 0.28];
+        let len_u = 0.30;
+        let len_l = 0.28;
+
+        let sol = arm_ik::solve_two_bone_ik(shoulder, target, pole, len_u, len_l)
+            .expect("valid reachable 2-bone target");
+
+        let dist = |a: [f32; 3], b: [f32; 3]| {
+            f32_sqrt_approx(
+                (a[0] - b[0]) * (a[0] - b[0])
+                    + (a[1] - b[1]) * (a[1] - b[1])
+                    + (a[2] - b[2]) * (a[2] - b[2]),
+            )
+        };
+        // Exact limb lengths preserved (zero arm stretching).
+        assert!(approx(dist(shoulder, sol.elbow_pos), len_u, 1e-3));
+        assert!(approx(dist(sol.elbow_pos, sol.hand_pos), len_l, 1e-3));
+        // Reachable target reached cleanly.
+        assert!(dist(sol.hand_pos, target) < 1e-3);
+        // Elbow bends outward to Jason's left (-X) toward the pole point.
+        assert!(sol.elbow_pos[0] < shoulder[0]);
+        assert!(sol.elbow_pos[0] < sol.hand_pos[0]);
+
+        // Over-extended target clamps cleanly without NaN or stretching.
+        let far = [0.0, 2.0, 0.4];
+        let sol_far = arm_ik::solve_two_bone_ik(shoulder, far, pole, len_u, len_l)
+            .expect("far target should clamp cleanly");
+        assert!(approx(dist(shoulder, sol_far.elbow_pos), len_u, 1e-3));
+        assert!(approx(dist(sol_far.elbow_pos, sol_far.hand_pos), len_l, 1e-3));
+        assert!(dist(shoulder, sol_far.hand_pos) <= (len_u + len_l) * 0.99);
+    }
+
+    #[test]
+    fn arm_ik_quat_from_to_handles_orthogonal_parallel_and_opposite() {
+        use viper::facial::quat_rotate_vec3;
+
+        let cases: &[([f32; 3], [f32; 3])] = &[
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]),
+            ([-0.6, 0.8, 0.0], [0.2, 0.9, -0.387_298_3]),
+        ];
+        for &(from, to) in cases {
+            let q = arm_ik::quat_from_to(from, to);
+            let rot = quat_rotate_vec3(q, from);
+            let dot = rot[0] * to[0] + rot[1] * to[1] + rot[2] * to[2];
+            assert!(dot > 0.995, "from={from:?} to={to:?} rot={rot:?} dot={dot}");
+        }
+    }
+
+    #[test]
+    fn arm_ik_buffer_applier_moves_left_arm_and_fingers_leaves_right_arm_untouched() {
+        use viper::facial::{quat_identity, TransformV};
+
+        // Synthetic 6-bone hierarchy:
+        // 0: Spine3 (root)
+        // 1: L_UpperArm (parent 0)
+        // 2: L_Forearm (parent 1)
+        // 3: L_Hand (parent 2)
+        // 4: L_Finger (parent 3)
+        // 5: R_UpperArm (parent 0) - must NOT be modified
+        const N: usize = 6;
+        let parents: [i16; N] = [-1, 0, 1, 2, 3, 0];
+        let mut locals = [TransformV::IDENTITY; N];
+        locals[0].trans = [0.0, 0.0, 0.42, 0.0];
+        locals[1].trans = [-0.18, 0.0, 0.0, 0.0];
+        locals[2].trans = [0.0, 0.0, -0.30, 0.0]; // hanging straight down
+        locals[3].trans = [0.0, 0.0, -0.28, 0.0];
+        locals[4].trans = [0.0, 0.0, -0.08, 0.0];
+        locals[5].trans = [0.18, 0.0, 0.0, 0.0];
+
+        let mut objs = [TransformV::IDENTITY; N];
+        objs[0] = locals[0];
+        for i in 1..N {
+            objs[i] = TransformV::compose(objs[parents[i] as usize], locals[i]);
+        }
+        let r_arm_before = objs[5];
+
+        let byte_len = SkeletonBufferView::required_buffer_bytes(N, N);
+        let mut raw = alloc::vec![0u8; byte_len];
+        let stride = viper_rt::layout::game::native_mesh::TRANSFORM_V_SIZE;
+        unsafe {
+            for i in 0..N {
+                core::ptr::write_unaligned(raw.as_mut_ptr().add(i * stride) as *mut TransformV, locals[i]);
+                core::ptr::write_unaligned(
+                    raw.as_mut_ptr().add((N + 1 + i) * stride) as *mut TransformV,
+                    objs[i],
+                );
+                let slot_off = (2 * N + 1) * stride + i * 2;
+                core::ptr::write_unaligned(raw.as_mut_ptr().add(slot_off) as *mut i16, i as i16);
+            }
+        }
+
+        let target = [0.02, 0.38, 0.40];
+        let pole = [-0.45, 0.25, 0.28];
+        let (elbow, hand) = unsafe {
+            arm_ik::apply_left_arm_ik_to_buffer(
+                raw.as_mut_ptr() as usize,
+                N,
+                N,
+                parents.as_ptr(),
+                N,
+                1,
+                2,
+                3,
+                target,
+                pole,
+                1.0,
+            )
+        }
+        .expect("IK should apply cleanly");
+
+        let read_obj = |i: usize| unsafe {
+            core::ptr::read_unaligned(raw.as_ptr().add((N + 1 + i) * stride) as *const TransformV)
+        };
+        let finger_obj = read_obj(4);
+        let r_arm_after = read_obj(5);
+
+        // Hand reaches the hostage neck/chest target in front of Jason (+Y).
+        assert!(approx(hand[0], target[0], 5e-3));
+        assert!(approx(hand[1], target[1], 5e-3));
+        assert!(approx(hand[2], target[2], 5e-3));
+        // Elbow wraps out to the left of the shoulder (-X < -0.18) and forward (+Y > 0.05).
+        assert!(elbow[0] < -0.20, "elbow={elbow:?}");
+        assert!(elbow[1] > 0.05, "elbow={elbow:?}");
+        // Finger propagated smoothly with hand (~0.08 m from hand).
+        let fdist = f32_sqrt_approx(
+            (finger_obj.trans[0] - hand[0]) * (finger_obj.trans[0] - hand[0])
+                + (finger_obj.trans[1] - hand[1]) * (finger_obj.trans[1] - hand[1])
+                + (finger_obj.trans[2] - hand[2]) * (finger_obj.trans[2] - hand[2]),
+        );
+        assert!(approx(fdist, 0.08, 1e-3));
+        // Right arm completely untouched!
+        assert_eq!(r_arm_after.rot, r_arm_before.rot);
+        assert_eq!(r_arm_after.trans, r_arm_before.trans);
+        assert_eq!(r_arm_before.rot, quat_identity());
+    }
+
+    #[test]
+    fn arm_ik_hostage_targets_rotate_with_player_heading() {
+        let player_pos = Vec3::new(100.0, 200.0, 10.0);
+        // Heading West (+PI/2): fwd = (-1, 0, 0), right = (0, 1, 0), up = (0, 0, 1).
+        let basis = math::basis(FRAC_PI_2);
+        // Hostage neck is 0.36 m ahead (-X), 0.10 m left (-Y), +0.46 m up (+Z).
+        let neck_world = Vec3::new(99.64, 199.90, 10.46);
+        let r_clav_world = Vec3::new(99.64, 200.04, 10.42);
+
+        let (hand_t, pole_t) = arm_ik::compute_hostage_arm_targets(
+            player_pos,
+            basis,
+            Some(neck_world),
+            Some(r_clav_world),
+            HOSTAGE_HOLD_OFFSET,
+        );
+        // In player object space, hand target sits forward (+Y > 0.35) and slightly right of hostage neck.
+        assert!(hand_t[1] > 0.35 && hand_t[1] < 0.55);
+        assert!(hand_t[0] > -0.10 && hand_t[0] < 0.20);
+        assert!(hand_t[2] > 0.30 && hand_t[2] < 0.50);
+        // Elbow pole sits out to player's left (-X < -0.25).
+        assert!(pole_t[0] < -0.25);
     }
 }
