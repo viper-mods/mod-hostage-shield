@@ -163,9 +163,26 @@ const CHORD_SUPPRESS_TAIL_MS: u64 = 220;
 // The attached hostage's root does not sit at the attach offset (measured 0.67-0.71 m from the
 // offset point while still attached), so the hold is never judged by its offset.
 const HOLD_LOST_M: f32 = 2.0;
-// How often the hold is checked.
-const HOLD_CHECK_INTERVAL_MS: u64 = 1000;
+// Maximum distance at which a native police/AI tug can still be resisted & pulled back into hold;
+// beyond this (e.g., teleport/vehicle knockback), release cleanly.
+const REATTACH_MAX_DIST_M: f32 = 8.0;
+// How often the hold is enforced (200 ms = 5 Hz so police/hostile AI cannot hijack a 1-second gap).
+const HOLD_CHECK_INTERVAL_MS: u64 = 200;
 const MENU_REFRESH_MS: u64 = 250;
+
+// Hostage struggle / escape-resistance tuning.
+const STRUGGLE_WARN_THRESHOLD: f32 = 0.75;
+const RESISTED_TUG_COOLDOWN_MS: u64 = 1_500;
+const STRUGGLE_AIMING_RATE_MULT: f32 = 0.65;
+const STRUGGLE_SPRINTING_RATE_MULT: f32 = 1.35;
+const HARD_TOUGH_HOLD_SECS: f32 = 24.0;
+const HARD_CIV_HOLD_SECS: f32 = 45.0;
+const CLASSIC_TOUGH_HOLD_SECS: f32 = 11.0;
+const CLASSIC_CIV_HOLD_SECS: f32 = 24.0;
+const HARD_HIT_STRUGGLE_SPIKE: f32 = 0.08;
+const CLASSIC_HIT_STRUGGLE_SPIKE: f32 = 0.16;
+const HARD_TUG_STRUGGLE_SPIKE: f32 = 0.12;
+const CLASSIC_TUG_STRUGGLE_SPIKE: f32 = 0.25;
 
 // Grab range presets (meters).
 const GRAB_RANGE_PRESETS: [f32; 3] = [2.5, 3.5, 4.5];
@@ -175,6 +192,8 @@ const DEFAULT_GRAB_RANGE_IDX: usize = 1; // 3.5m
 // Store keys (`g.store()`).
 const KEY_SHIELD_ABSORB: &str = "hostage_shield.shield_absorb";
 const KEY_PROTECT_PARTNER: &str = "hostage_shield.protect_partner";
+const KEY_DISARM_ON_GRAB: &str = "hostage_shield.disarm_on_grab";
+const KEY_ESCAPE_DIFFICULTY: &str = "hostage_shield.escape_difficulty";
 const KEY_GRAB_RANGE_IDX: &str = "hostage_shield.grab_range_idx";
 const KEY_THROW_POWER: &str = "hostage_shield.throw_power";
 const KEY_CONTROLLER_PRESET: &str = "hostage_shield.controller_preset";
@@ -186,11 +205,13 @@ const ROW_STATUS: usize = 0;
 const ROW_GRAB_RELEASE: usize = 1;
 const ROW_THROW: usize = 2;
 const ROW_EXECUTE: usize = 3;
-const ROW_CONTROLLER_PRESET: usize = 4;
-const ROW_SHIELD_ABSORB: usize = 5;
-const ROW_PROTECT_PARTNER: usize = 6;
-const ROW_GRAB_RANGE: usize = 7;
-const ROW_THROW_POWER: usize = 8;
+const ROW_DISARM_ON_GRAB: usize = 4;
+const ROW_ESCAPE_DIFFICULTY: usize = 5;
+const ROW_CONTROLLER_PRESET: usize = 6;
+const ROW_SHIELD_ABSORB: usize = 7;
+const ROW_PROTECT_PARTNER: usize = 8;
+const ROW_GRAB_RANGE: usize = 9;
+const ROW_THROW_POWER: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Pure testable domain types, math, state machine, damage transfer & TOML seeding
@@ -438,9 +459,201 @@ impl ControllerPollState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeDifficulty {
+    /// Much stronger grip (~24s for police/hostiles, ~45s for civilians; aiming slows struggle).
+    Hard,
+    /// Hostage never breaks free on their own; native AI tugs are resisted and re-locked.
+    Off,
+    /// Faster struggle (~11s for police/hostiles, ~24s for civilians) for more frequent reversals.
+    Classic,
+}
+
+impl EscapeDifficulty {
+    fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::Off,
+            2 => Self::Classic,
+            _ => Self::Hard,
+        }
+    }
+
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::Hard => 0,
+            Self::Off => 1,
+            Self::Classic => 2,
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::Hard => Self::Off,
+            Self::Off => Self::Classic,
+            Self::Classic => Self::Hard,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hard => "Hard (Default)",
+            Self::Off => "Off (Never Escape)",
+            Self::Classic => "Classic",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Hard => {
+                "Strong grip: police/hostiles take ~24s of struggle before breaking free & reversing. Aiming slows struggle."
+            }
+            Self::Off => {
+                "Hostages never break free on their own; police/AI escape tugs are resisted until you release, throw, or execute."
+            }
+            Self::Classic => {
+                "Faster struggle (~11s for police/hostiles) for more frequent tense reversals."
+            }
+        }
+    }
+
+    fn base_hold_secs(self, tough_hostage: bool) -> Option<f32> {
+        match (self, tough_hostage) {
+            (Self::Off, _) => None,
+            (Self::Hard, true) => Some(HARD_TOUGH_HOLD_SECS),
+            (Self::Hard, false) => Some(HARD_CIV_HOLD_SECS),
+            (Self::Classic, true) => Some(CLASSIC_TOUGH_HOLD_SECS),
+            (Self::Classic, false) => Some(CLASSIC_CIV_HOLD_SECS),
+        }
+    }
+
+    fn hit_spike(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Hard => HARD_HIT_STRUGGLE_SPIKE,
+            Self::Classic => CLASSIC_HIT_STRUGGLE_SPIKE,
+        }
+    }
+
+    fn tug_spike(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Hard => HARD_TUG_STRUGGLE_SPIKE,
+            Self::Classic => CLASSIC_TUG_STRUGGLE_SPIKE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeOutcome {
+    Hold,
+    WarnStruggling,
+    BreakFreeAndReverse,
+}
+
+/// Tracks hostage struggle buildup so police/armed NPCs cannot escape instantly on a single AI
+/// frame, while still enabling a dramatic struggle warning and unarmed/hostile reversal when
+/// `EscapeDifficulty` is `Hard` or `Classic`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct EscapeResistance {
+    struggle: f32,
+    tough_hostage: bool,
+    warned: bool,
+    last_tick_ms: u64,
+    last_tug_ms: u64,
+    has_tugged: bool,
+}
+
+impl EscapeResistance {
+    fn reset(&mut self, tough_hostage: bool, now_ms: u64) {
+        self.struggle = 0.0;
+        self.tough_hostage = tough_hostage;
+        self.warned = false;
+        self.last_tick_ms = now_ms;
+        self.last_tug_ms = 0;
+        self.has_tugged = false;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_struggling(&self) -> bool {
+        self.struggle >= STRUGGLE_WARN_THRESHOLD
+    }
+
+    fn evaluate(&mut self, difficulty: EscapeDifficulty) -> EscapeOutcome {
+        if difficulty == EscapeDifficulty::Off {
+            self.struggle = 0.0;
+            self.warned = false;
+            return EscapeOutcome::Hold;
+        }
+        if self.struggle >= 1.0 {
+            self.struggle = 1.0;
+            return EscapeOutcome::BreakFreeAndReverse;
+        }
+        if self.struggle >= STRUGGLE_WARN_THRESHOLD && !self.warned {
+            self.warned = true;
+            return EscapeOutcome::WarnStruggling;
+        }
+        EscapeOutcome::Hold
+    }
+
+    fn advance(
+        &mut self,
+        now_ms: u64,
+        difficulty: EscapeDifficulty,
+        player_aiming: bool,
+        player_sprinting: bool,
+    ) -> EscapeOutcome {
+        let dt_ms = now_ms.saturating_sub(self.last_tick_ms).min(500);
+        self.last_tick_ms = now_ms;
+        let Some(base_secs) = difficulty.base_hold_secs(self.tough_hostage) else {
+            return self.evaluate(difficulty);
+        };
+        if dt_ms == 0 || base_secs <= 0.0 {
+            return self.evaluate(difficulty);
+        }
+        let dt_s = dt_ms as f32 * 0.001;
+        let rate_mult = if player_aiming {
+            STRUGGLE_AIMING_RATE_MULT
+        } else if player_sprinting {
+            STRUGGLE_SPRINTING_RATE_MULT
+        } else {
+            1.0
+        };
+        self.struggle = (self.struggle + (dt_s / base_secs) * rate_mult).clamp(0.0, 1.0);
+        self.evaluate(difficulty)
+    }
+
+    fn on_player_hit(&mut self, difficulty: EscapeDifficulty) -> EscapeOutcome {
+        let spike = difficulty.hit_spike();
+        if spike > 0.0 {
+            self.struggle = (self.struggle + spike).clamp(0.0, 1.0);
+        }
+        self.evaluate(difficulty)
+    }
+
+    /// Called when native AI / physics briefly pulls the hostage past `HOLD_LOST_M` while still
+    /// close enough to pull back into the hold. Throttled so a stubborn police task cannot drain
+    /// the grip instantaneously across consecutive frames.
+    fn on_resisted_tug(&mut self, now_ms: u64, difficulty: EscapeDifficulty) -> EscapeOutcome {
+        if difficulty == EscapeDifficulty::Off {
+            return EscapeOutcome::Hold;
+        }
+        if !self.has_tugged || now_ms.saturating_sub(self.last_tug_ms) >= RESISTED_TUG_COOLDOWN_MS {
+            self.has_tugged = true;
+            self.last_tug_ms = now_ms;
+            self.struggle = (self.struggle + difficulty.tug_spike()).clamp(0.0, 1.0);
+        }
+        self.evaluate(difficulty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostageConfig {
     human_shield_absorption: bool,
     protect_partner: bool,
+    disarm_on_grab: bool,
+    escape_difficulty: EscapeDifficulty,
     grab_range_idx: usize,
     throw_power: ThrowPower,
     controller_preset: ControllerPreset,
@@ -451,6 +664,8 @@ impl Default for HostageConfig {
         Self {
             human_shield_absorption: true,
             protect_partner: true,
+            disarm_on_grab: true,
+            escape_difficulty: EscapeDifficulty::Hard,
             grab_range_idx: DEFAULT_GRAB_RANGE_IDX,
             throw_power: ThrowPower::Normal,
             controller_preset: ControllerPreset::LbFace,
@@ -1046,6 +1261,37 @@ struct SavedHostageOverrides {
     /// The hostage was hostile to the player (Dislike or Hate) before the grab: the relationship
     /// group they go back to on release.
     hostage_was_hostile: bool,
+    /// Whether this hostage had weapons stripped/disarmed during the hold.
+    disarmed: bool,
+}
+
+/// Summary of disarming a hostage ped on grab (or enforcing disarmament while held).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DisarmReport {
+    was_armed: bool,
+    dropped_hash: Option<u32>,
+    removed_count: u32,
+}
+
+/// Drops the hostage's currently held weapon to the ground and strips every remaining weapon from
+/// their inventory (holstered sidearms, tasers, rifles, batons) so police/armed NPCs cannot pull
+/// a gun during or immediately after a hostage grab.
+fn disarm_hostage(ped: &Ped<'_>) -> DisarmReport {
+    let held = ped.weapon_in_hand().ok().flatten();
+    let armed_in_hand = held.is_some() || ped.is_armed().unwrap_or(false);
+    if armed_in_hand {
+        let _ = ped.drop_weapon();
+        if let Some(w) = held {
+            let _ = ped.remove_weapon(w);
+        }
+    }
+    let removed_count = ped.remove_all_weapons().unwrap_or(0);
+    let _ = ped.holster_weapon();
+    DisarmReport {
+        was_armed: armed_in_hand || removed_count > 0,
+        dropped_hash: held.map(|w| w.hash()),
+        removed_count,
+    }
 }
 
 /// The relationship group a released hostage goes back to. The game has no way to read a ped's
@@ -1077,6 +1323,7 @@ struct ModState {
     keys: KeyNames,
     config: HostageConfig,
     sm: HostageStateMachine,
+    resistance: EscapeResistance,
     pad_poll: ControllerPollState,
     chord_suppress_until_ms: u64,
     natives: Natives,
@@ -1098,6 +1345,7 @@ impl ModState {
             keys: KeyNames::default(),
             config: HostageConfig::default(),
             sm: HostageStateMachine::default(),
+            resistance: EscapeResistance::default(),
             pad_poll: ControllerPollState::default(),
             chord_suppress_until_ms: 0,
             natives: Natives::new(),
@@ -1119,6 +1367,12 @@ impl ModState {
         if let Some(v) = store.get_bool(KEY_PROTECT_PARTNER) {
             self.config.protect_partner = v;
         }
+        if let Some(v) = store.get_bool(KEY_DISARM_ON_GRAB) {
+            self.config.disarm_on_grab = v;
+        }
+        if let Some(v) = store.get_i64(KEY_ESCAPE_DIFFICULTY) {
+            self.config.escape_difficulty = EscapeDifficulty::from_u64(v.max(0) as u64);
+        }
         if let Some(v) = store.get_i64(KEY_GRAB_RANGE_IDX) {
             if v >= 0 && (v as usize) < GRAB_RANGE_PRESETS.len() {
                 self.config.grab_range_idx = v as usize;
@@ -1136,6 +1390,8 @@ impl ModState {
         let store = g.store();
         let _ = store.set(KEY_SHIELD_ABSORB, self.config.human_shield_absorption);
         let _ = store.set(KEY_PROTECT_PARTNER, self.config.protect_partner);
+        let _ = store.set(KEY_DISARM_ON_GRAB, self.config.disarm_on_grab);
+        let _ = store.set(KEY_ESCAPE_DIFFICULTY, self.config.escape_difficulty.to_u64());
         let _ = store.set(KEY_GRAB_RANGE_IDX, self.config.grab_range_idx as i64);
         let _ = store.set(KEY_THROW_POWER, self.config.throw_power.to_u64());
         let _ = store.set(KEY_CONTROLLER_PRESET, self.config.controller_preset.to_u64());
@@ -1246,6 +1502,7 @@ fn find_closest_grabbable_ped<'g>(
 
 fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
     arm_ik::clear();
+    st.resistance.clear();
     if let Some(saved) = st.saved_overrides.take() {
         if let Some(h) = hostage {
             if let Ok(hh) = h.handle() {
@@ -1334,12 +1591,13 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         return Ok(());
     }
 
-    let (range_m, protect_partner, shield_absorb) = {
+    let (range_m, protect_partner, shield_absorb, disarm_on_grab) = {
         let st = state.borrow();
         (
             st.config.grab_range_m(),
             st.config.protect_partner,
             st.config.human_shield_absorption,
+            st.config.disarm_on_grab,
         )
     };
 
@@ -1354,6 +1612,19 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let slot = target.entity().slot();
     let hostage_can_ragdoll = target.can_ragdoll().unwrap_or(true);
     let hostage_was_hostile = ped_relationship_to(g, &target, &me).is_some_and(|r| r >= REL_DISLIKE);
+    let disarm_report = if disarm_on_grab {
+        disarm_hostage(&target)
+    } else {
+        let held = target.weapon_in_hand().ok().flatten();
+        let armed = held.is_some() || target.is_armed().unwrap_or(false);
+        DisarmReport {
+            was_armed: armed,
+            dropped_hash: held.map(|w| w.hash()),
+            removed_count: 0,
+        }
+    };
+    let disarmed = disarm_on_grab && disarm_report.was_armed;
+    let tough_hostage = hostage_was_hostile || disarm_report.was_armed;
     let player_bullet_mult = if shield_absorb {
         let orig = me.damage_multiplier(DamageType::BULLET).unwrap_or(1.0);
         let _ = me.set_damage_multiplier(DamageType::BULLET, orig * SHIELD_PLAYER_BULLET_MULT);
@@ -1374,7 +1645,9 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
             hostage_can_ragdoll,
             player_bullet_mult,
             hostage_was_hostile,
+            disarmed,
         });
+        st.resistance.reset(tough_hostage, now);
         st.last_player_hp = me.entity().health().ok().map(|(hp, _)| hp);
         st.last_hold_check_ms = now;
         st.last_hesitation_scan_ms = 0;
@@ -1416,21 +1689,29 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
     let preset = state.borrow().config.controller_preset;
+    let disarm_tag = if disarmed { " (disarmed)" } else { "" };
     let msg = {
         let st = state.borrow();
         let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
         match preset {
             ControllerPreset::LbFace => {
-                format!("Holding hostage! Throw: {j} / L1+O/B | Execute: {x} / L1+Sq/X | Release: {h} / L1+Tri/Y")
+                format!("Holding hostage{disarm_tag}! Throw: {j} / L1+O/B | Execute: {x} / L1+Sq/X | Release: {h} / L1+Tri/Y")
             }
             ControllerPreset::Dpad => {
-                format!("Holding hostage! Throw: {j} / D-Left | Execute: {x} / D-Down | Release: {h} / D-Right")
+                format!("Holding hostage{disarm_tag}! Throw: {j} / D-Left | Execute: {x} / D-Down | Release: {h} / D-Right")
             }
-            ControllerPreset::Off => format!("Holding hostage! {j}: Throw | {x}: Execute | {h}: Release"),
+            ControllerPreset::Off => {
+                format!("Holding hostage{disarm_tag}! {j}: Throw | {x}: Execute | {h}: Release")
+            }
         }
     };
     let _ = g.notify(&msg);
-    viper::log!("hostage-shield v{MOD_VERSION}: grabbed hostage addr={addr:#x}");
+    viper::log!(
+        "hostage-shield v{MOD_VERSION}: grabbed hostage addr={addr:#x} hostile={hostage_was_hostile} armed={} disarmed={disarmed} dropped={:#x} removed={} tough={tough_hostage}",
+        disarm_report.was_armed,
+        disarm_report.dropped_hash.unwrap_or(0),
+        disarm_report.removed_count
+    );
 
     ensure_tick_loop(g, state);
     Ok(())
@@ -1757,6 +2038,58 @@ fn apply_cop_hesitation(g: &Game<'_>, me: &Ped<'_>, hostage_addr: usize, st: &mu
         .retain(|_, &mut ts| now.saturating_sub(ts) < COP_HESITATION_PER_PED_COOLDOWN_MS * 2);
 }
 
+/// Executes a clean hostage break-free / reversal once struggle reaches 100%:
+/// detaches & restores overrides (keeping disarmed hostages unarmed!), separates the ped cleanly
+/// from the player capsule, and makes tough/hostile hostages (such as police) square up to fight
+/// back unarmed while civilians flee in panic.
+fn trigger_hostage_reversal(
+    g: &Game<'_>,
+    state: &SharedState,
+    me: &Ped<'_>,
+    hostage: &Ped<'_>,
+    elapsed_s: f32,
+) {
+    let now = g.now_ms();
+    let (tough, disarmed, difficulty) = {
+        let mut st = state.borrow_mut();
+        let tough = st.resistance.tough_hostage;
+        let disarmed = st.saved_overrides.as_ref().is_some_and(|s| s.disarmed);
+        let diff = st.config.escape_difficulty;
+        let _ = st.sm.release(now);
+        restore_overrides(g, &mut st, Some(hostage));
+        (tough, disarmed, diff)
+    };
+
+    if disarmed {
+        // Ensure they remain unarmed on break-free so a disarmed cop reverses hand-to-hand.
+        let _ = disarm_hostage(hostage);
+    }
+
+    let _ = hostage.clear_tasks();
+    if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+        let sep = compute_hostage_anchor(my_pos, my_heading, 0.95, 0.0, 0.04);
+        let _ = hostage.entity().set_position(sep);
+        let [_, fwd, _] = math::basis(my_heading);
+        let _ = hostage.entity().activate_physics();
+        let _ = hostage
+            .entity()
+            .set_velocity(Vec3::new(fwd.x * 2.4, fwd.y * 2.4, 0.5));
+    }
+
+    if tough {
+        let _ = hostage.fight(me);
+        let _ = g.notify("Hostage broke free and reversed on you!");
+    } else {
+        let _ = hostage.flee_from(&me.entity());
+        let _ = g.notify("The hostage broke free!");
+    }
+    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+    viper::log!(
+        "hostage-shield v{MOD_VERSION}: hostage reversed/broke free after {elapsed_s:.2}s (difficulty={}, tough={tough}, disarmed={disarmed})",
+        difficulty.label()
+    );
+}
+
 fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let now = g.now_ms();
 
@@ -1796,12 +2129,34 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     }
 
     let elapsed_s = now.saturating_sub(grabbed_ms) as f32 * 0.001;
+    let player_aiming = controls::pressed(g, controls::AIM);
+    let player_sprinting = controls::pressed(g, controls::SPRINT);
 
-    // 1. The hostage rides the player (attached once at grab) and keeps the one task given then.
-    //    Nothing re-attaches them or gives them a task again: up to 0.1.8 a distance check that
-    //    misjudged the attached hostage as "out of the hold" re-attached them and restarted their
-    //    task every second, which looked like the hostage fighting their way out.
-    // 2. If something really took them out of the hold (far from the player), let them go.
+    // 1. Advance escape-resistance struggle meter (`Off` never advances; `Hard` holds strong).
+    let (difficulty, disarm_on_grab, tick_outcome) = {
+        let mut st = state.borrow_mut();
+        let diff = st.config.escape_difficulty;
+        let disarm = st.config.disarm_on_grab;
+        let out = st
+            .resistance
+            .advance(now, diff, player_aiming, player_sprinting);
+        (diff, disarm, out)
+    };
+    match tick_outcome {
+        EscapeOutcome::WarnStruggling => {
+            let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+            let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+        }
+        EscapeOutcome::BreakFreeAndReverse => {
+            trigger_hostage_reversal(g, state, &me, &hostage, elapsed_s);
+            return Ok(Flow::Continue);
+        }
+        EscapeOutcome::Hold => {}
+    }
+
+    // 2. Enforce hold every 200 ms (5 Hz): keep police/hostile AI from hijacking the hold,
+    //    keep armed hostages disarmed, and resist premature native detach/tugs according to
+    //    `EscapeDifficulty` instead of letting cops walk away on a single AI frame.
     let should_check = {
         let mut st = state.borrow_mut();
         if now.saturating_sub(st.last_hold_check_ms) >= HOLD_CHECK_INTERVAL_MS {
@@ -1816,28 +2171,92 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             (Ok(h), Ok(m)) => h.distance(m),
             _ => 0.0,
         };
-        if away > HOLD_LOST_M {
-            viper::log!("hostage-shield v{MOD_VERSION}: hostage left the hold ({away:.2} m away); released");
+        if away > REATTACH_MAX_DIST_M {
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: hostage separated ({away:.2} m away); released"
+            );
             release_hostage_internal(g, state, false, Some("The hostage broke free."));
             return Ok(Flow::Continue);
         }
-        // Keep non-temporary events blocked; only intervene on tasks if combat or flee somehow
-        // preempted `stand_still` (never blindly restart tasks or re-attach).
+
+        // Re-assert pacification, relationship group, and no-ragdoll so police dispatch AI
+        // cannot flip the cop hostile mid-hold.
+        let _ = hostage.set_can_ragdoll(false);
+        let _ = hostage.set_relationship_group(RelationshipGroup::PLAYER);
         if let Ok(hh) = hostage.handle() {
-            state.borrow_mut().natives.set_blocking_of_non_temporary_events(hh, true);
+            state
+                .borrow_mut()
+                .natives
+                .set_blocking_of_non_temporary_events(hh, true);
         }
-        let fighting_or_fleeing = hostage
-            .task_of(TaskKind::FIGHT)
-            .is_ok_and(|t| t.status(g).is_active())
-            || hostage
-                .task_of(TaskKind::FLEE)
-                .is_ok_and(|t| t.status(g).is_active());
-        if fighting_or_fleeing {
-            if let Ok(hh) = hostage.handle() {
-                state.borrow_mut().natives.clear_ped_events(hh);
+
+        // Keep disarmed hostages disarmed if a delayed draw/equip request fired right at grab.
+        if disarm_on_grab
+            && (hostage.is_armed().unwrap_or(false)
+                || hostage.weapon_in_hand().ok().flatten().is_some())
+        {
+            let rep = disarm_hostage(&hostage);
+            if rep.was_armed {
+                if let Some(saved) = state.borrow_mut().saved_overrides.as_mut() {
+                    saved.disarmed = true;
+                }
+                viper::log!(
+                    "hostage-shield v{MOD_VERSION}: re-disarmed hostage during hold (removed={})",
+                    rep.removed_count
+                );
+            }
+        }
+
+        if away > HOLD_LOST_M {
+            // Something (e.g. a police melee/arrest task or physics bump) briefly detached or
+            // tugged the hostage past `HOLD_LOST_M`. Resist it based on `EscapeDifficulty`!
+            let tug_outcome = state.borrow_mut().resistance.on_resisted_tug(now, difficulty);
+            match tug_outcome {
+                EscapeOutcome::BreakFreeAndReverse => {
+                    trigger_hostage_reversal(g, state, &me, &hostage, elapsed_s);
+                    return Ok(Flow::Continue);
+                }
+                EscapeOutcome::WarnStruggling => {
+                    let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+                    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+                }
+                EscapeOutcome::Hold => {}
+            }
+            if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
+                let mut st = state.borrow_mut();
+                st.natives.clear_ped_events(hh);
+                st.natives.set_collision(hh, false);
+                st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
             }
             let _ = hostage.clear_tasks();
             let _ = hostage.stand_still(None);
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: resisted hostage tug ({away:.2} m, difficulty={}, struggle={:.2})",
+                difficulty.label(),
+                state.borrow().resistance.struggle
+            );
+        } else {
+            // Only intervene on tasks if combat, shooting, fleeing, or chasing somehow preempted
+            // `stand_still` (never blindly restart tasks or re-attach during a clean hold).
+            let hostile_task = hostage
+                .task_of(TaskKind::FIGHT)
+                .is_ok_and(|t| t.status(g).is_active())
+                || hostage
+                    .task_of(TaskKind::FLEE)
+                    .is_ok_and(|t| t.status(g).is_active())
+                || hostage
+                    .task_of(TaskKind::SHOOT)
+                    .is_ok_and(|t| t.status(g).is_active())
+                || hostage
+                    .task_of(TaskKind::GO_TO_ENTITY)
+                    .is_ok_and(|t| t.status(g).is_active());
+            if hostile_task {
+                if let Ok(hh) = hostage.handle() {
+                    state.borrow_mut().natives.clear_ped_events(hh);
+                }
+                let _ = hostage.clear_tasks();
+                let _ = hostage.stand_still(None);
+            }
         }
     }
 
@@ -1852,12 +2271,13 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         let _ = st.facial.apply_to_ped(&hostage, elapsed_s);
     }
 
-    // 4. Human shield damage absorption & nearby hostile hesitation.
-    let (shield_enabled, transfer) = {
+    // 5. Human shield damage absorption & nearby hostile hesitation.
+    let (shield_enabled, transfer, hit_outcome) = {
         let mut st = state.borrow_mut();
         sync_shield_multiplier(&me, &mut st);
         let shield_on = st.config.human_shield_absorption;
         let cur_hp = me.entity().health().ok().map(|(hp, _)| hp);
+        let took_hit = matches!((st.last_player_hp, cur_hp), (Some(prev), Some(now_hp)) if now_hp + 1.0 <= prev);
         let transfer = match (st.last_player_hp, cur_hp) {
             (Some(prev), Some(now_hp)) if now_hp < prev => {
                 compute_shield_damage_transfer(prev - now_hp, shield_on, true)
@@ -1867,7 +2287,12 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         if let Some(hp) = cur_hp {
             st.last_player_hp = Some(hp);
         }
-        (shield_on, transfer)
+        let hit_out = if took_hit {
+            st.resistance.on_player_hit(difficulty)
+        } else {
+            EscapeOutcome::Hold
+        };
+        (shield_on, transfer, hit_out)
     };
 
     if let Some(t) = transfer {
@@ -1877,6 +2302,18 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             state.borrow_mut().last_player_hp = Some(restored as f32);
         }
         let _ = hostage.damage(t.hostage_damage);
+    }
+
+    match hit_outcome {
+        EscapeOutcome::WarnStruggling => {
+            let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+            let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+        }
+        EscapeOutcome::BreakFreeAndReverse => {
+            trigger_hostage_reversal(g, state, &me, &hostage, elapsed_s);
+            return Ok(Flow::Continue);
+        }
+        EscapeOutcome::Hold => {}
     }
 
     if shield_enabled {
@@ -1918,7 +2355,17 @@ impl HostageMenu {
         let cfg = st.config;
         let holding = st.sm.is_holding();
 
-        let status_val = st.sm.status_label();
+        let status_val = if holding {
+            if st.resistance.is_struggling() {
+                "Holding (Struggling!)"
+            } else if st.saved_overrides.as_ref().is_some_and(|s| s.disarmed) {
+                "Holding (Disarmed)"
+            } else {
+                st.sm.status_label()
+            }
+        } else {
+            st.sm.status_label()
+        };
         let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
         let grab_label = match (holding, cfg.controller_preset.grab_hint()) {
             (true, Some(pad)) => format!("Release Hostage ({h} / {pad})"),
@@ -1956,6 +2403,11 @@ impl HostageMenu {
                 .description("Shove and launch your held hostage forward into enemies or out of the way."),
             Row::action(execute_label)
                 .description("Fire a point-blank shot into your held hostage and release them."),
+            Row::toggle("Disarm Hostage on Grab", cfg.disarm_on_grab)
+                .description("Drops and strips an armed hostage's weapons on grab so police cannot pull a gun on you."),
+            Row::action("Escape Difficulty")
+                .detail(cfg.escape_difficulty.label())
+                .description(cfg.escape_difficulty.description()),
             Row::action("Controller Controls")
                 .detail(cfg.controller_preset.label())
                 .description(controller_desc),
@@ -1999,6 +2451,20 @@ impl MenuHandler for HostageMenu {
             }
             ROW_EXECUTE => {
                 action_execute_hostage(g, &self.state)?;
+            }
+            ROW_DISARM_ON_GRAB => {
+                let mut st = self.state.borrow_mut();
+                st.config.disarm_on_grab = !st.config.disarm_on_grab;
+                st.save_store(g);
+            }
+            ROW_ESCAPE_DIFFICULTY => {
+                let mut st = self.state.borrow_mut();
+                st.config.escape_difficulty = st.config.escape_difficulty.cycle();
+                if st.config.escape_difficulty == EscapeDifficulty::Off {
+                    st.resistance.struggle = 0.0;
+                    st.resistance.warned = false;
+                }
+                st.save_store(g);
             }
             ROW_CONTROLLER_PRESET => {
                 let mut st = self.state.borrow_mut();
@@ -2772,5 +3238,116 @@ mod tests {
         assert!(hand_t[2] > 0.30 && hand_t[2] < 0.50);
         // Elbow pole sits out to player's left (-X < -0.25).
         assert!(pole_t[0] < -0.25);
+    }
+
+    #[test]
+    fn disarm_and_escape_difficulty_defaults_and_cycling() {
+        let cfg = HostageConfig::default();
+        assert!(cfg.disarm_on_grab);
+        assert_eq!(cfg.escape_difficulty, EscapeDifficulty::Hard);
+
+        assert_eq!(EscapeDifficulty::from_u64(0), EscapeDifficulty::Hard);
+        assert_eq!(EscapeDifficulty::from_u64(1), EscapeDifficulty::Off);
+        assert_eq!(EscapeDifficulty::from_u64(2), EscapeDifficulty::Classic);
+        assert_eq!(EscapeDifficulty::from_u64(99), EscapeDifficulty::Hard);
+
+        assert_eq!(EscapeDifficulty::Hard.cycle(), EscapeDifficulty::Off);
+        assert_eq!(EscapeDifficulty::Off.cycle(), EscapeDifficulty::Classic);
+        assert_eq!(EscapeDifficulty::Classic.cycle(), EscapeDifficulty::Hard);
+    }
+
+    #[test]
+    fn escape_resistance_off_never_breaks_free() {
+        let mut r = EscapeResistance::default();
+        r.reset(true, 1_000);
+        let mut t = 1_000;
+        for _ in 0..400 {
+            t += 250;
+            assert_eq!(
+                r.advance(t, EscapeDifficulty::Off, false, true),
+                EscapeOutcome::Hold
+            );
+            assert_eq!(r.on_player_hit(EscapeDifficulty::Off), EscapeOutcome::Hold);
+            assert_eq!(
+                r.on_resisted_tug(t, EscapeDifficulty::Off),
+                EscapeOutcome::Hold
+            );
+        }
+        assert_eq!(r.struggle, 0.0);
+        assert!(!r.is_struggling());
+    }
+
+    #[test]
+    fn escape_resistance_hard_holds_much_longer_than_classic_and_warns_before_reversal() {
+        let simulate_to_break = |diff: EscapeDifficulty, tough: bool, aiming: bool| -> (u64, bool) {
+            let mut r = EscapeResistance::default();
+            r.reset(tough, 0);
+            let mut t = 0u64;
+            let mut warned = false;
+            for _ in 0..5_000 {
+                t += 100;
+                match r.advance(t, diff, aiming, false) {
+                    EscapeOutcome::WarnStruggling => warned = true,
+                    EscapeOutcome::BreakFreeAndReverse => return (t, warned),
+                    EscapeOutcome::Hold => {}
+                }
+            }
+            panic!("did not break free within 500s");
+        };
+
+        let (hard_cop_ms, hard_warned) = simulate_to_break(EscapeDifficulty::Hard, true, false);
+        let (hard_cop_aim_ms, _) = simulate_to_break(EscapeDifficulty::Hard, true, true);
+        let (classic_cop_ms, classic_warned) =
+            simulate_to_break(EscapeDifficulty::Classic, true, false);
+        let (hard_civ_ms, _) = simulate_to_break(EscapeDifficulty::Hard, false, false);
+
+        assert!(hard_warned);
+        assert!(classic_warned);
+        // Hard cop hold (~24s) is >2x longer than Classic cop hold (~11s).
+        assert!(
+            hard_cop_ms >= 23_000 && hard_cop_ms <= 25_000,
+            "hard_cop_ms={hard_cop_ms}"
+        );
+        assert!(
+            classic_cop_ms >= 10_000 && classic_cop_ms <= 12_000,
+            "classic_cop_ms={classic_cop_ms}"
+        );
+        assert!(hard_cop_ms > classic_cop_ms * 2);
+        // Aiming slows struggle substantially (~37s on Hard).
+        assert!(
+            hard_cop_aim_ms > 34_000,
+            "hard_cop_aim_ms={hard_cop_aim_ms}"
+        );
+        // Unarmed civilians hold much longer than cops/hostiles (~45s on Hard).
+        assert!(hard_civ_ms >= 44_000, "hard_civ_ms={hard_civ_ms}");
+    }
+
+    #[test]
+    fn escape_resistance_resisted_tug_is_throttled_and_never_insta_breaks_on_hard() {
+        let mut r = EscapeResistance::default();
+        r.reset(true, 1_000);
+
+        // Rapid consecutive tug checks within cooldown (1500ms) only count once (+0.12 on Hard).
+        assert_eq!(
+            r.on_resisted_tug(1_200, EscapeDifficulty::Hard),
+            EscapeOutcome::Hold
+        );
+        let after_first = r.struggle;
+        assert!(approx(after_first, HARD_TUG_STRUGGLE_SPIKE, 1e-4));
+
+        for dt in [1_400, 1_600, 2_000, 2_600] {
+            assert_eq!(
+                r.on_resisted_tug(dt, EscapeDifficulty::Hard),
+                EscapeOutcome::Hold
+            );
+            assert!(approx(r.struggle, after_first, 1e-4));
+        }
+
+        // After the 1500ms cooldown expires, the next tug registers cleanly.
+        assert_eq!(
+            r.on_resisted_tug(2_750, EscapeDifficulty::Hard),
+            EscapeOutcome::Hold
+        );
+        assert!(approx(r.struggle, HARD_TUG_STRUGGLE_SPIKE * 2.0, 1e-4));
     }
 }

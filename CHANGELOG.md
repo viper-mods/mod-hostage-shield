@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.11
+
+- **New: Disarm Hostage on Grab (enabled by default, toggleable in menu).** Grabbing an armed NPC or police officer immediately drops their held weapon and strips any holstered backup weapons from their inventory, keeping them disarmed throughout the hold and even if they later break free so police cannot pull a gun on you during or after a grab.
+- **New: Tougher Police & Hostage Escape Resistance (`Escape Difficulty` in menu).** Tightened hold enforcement (5 Hz event/task/relationship-group lock covering combat, shooting, fleeing, and pursuit) and added a configurable struggle/reversal system so police no longer break out instantly on a single AI frame:
+  - **Hard (Default)**: Strong grip (~24s for police/armed/hostiles, ~45s for civilians; aiming slows struggle and early AI detach tugs are resisted and pulled back in) with a struggle warning at 75% before a dramatic unarmed/hostile reversal.
+  - **Off (Never Escape)**: Hostages stay locked in your hold until you release, throw, or execute them.
+  - **Classic**: Faster struggle (~11s for police/hostiles) for more frequent tense reversals.
+
 ## v0.1.10
 
 - **Fixed: hostage stays completely locked in the hold (no more twitching, reacting, or fighting out).** Resolves GTA VI's native `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS` (`0xCA1DD9726ADFE8A4`) and `CLEAR_PED_EVENTS` (`0x38CE207FD2689242`) to suppress ambient shocking, flee, and combat events in task tree slot 2 while held, then re-enables events cleanly on release/throw/execute so the hostage flees normally when let go.
