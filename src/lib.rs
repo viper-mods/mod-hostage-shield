@@ -91,9 +91,10 @@ const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");
 const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
 const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
 const CTRL_FRONTEND_DOWN: Control = Control::named("INPUT_FRONTEND_DOWN");
-const CTRL_MELEE_ATTACK: Control = Control::named("INPUT_MELEE_ATTACK");
 const CTRL_MELEE_ATTACK_LIGHT: Control = Control::named("INPUT_MELEE_ATTACK_LIGHT");
 const CTRL_MELEE_BLOCK: Control = Control::named("INPUT_MELEE_BLOCK");
+const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
+const CTRL_ACCURATE_AIM: Control = Control::named("INPUT_ACCURATE_AIM");
 const CTRL_DETONATE: Control = Control::named("INPUT_DETONATE");
 const CTRL_CHARACTER_WHEEL: Control = Control::named("INPUT_CHARACTER_WHEEL");
 const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");
@@ -139,12 +140,14 @@ const REL_DISLIKE: u32 = 4;
 // Hostage positioning & physics constants.
 const HOSTAGE_FORWARD_OFFSET_M: f32 = 0.68;
 // Where the hostage rides on the player while held (player space: right, forward, up), attached once:
-// snug in front and slightly left so Jason's left arm wraps across their neck/chest while his right
-// hand aims cleanly past their right shoulder.
-const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.10, 0.36, 0.0);
+// snug in front and offset left so Jason's left arm wraps across their neck/chest while his right
+// hand aims and shoots freely past bulky police/NPC shoulders without obstruction.
+const HOSTAGE_HOLD_OFFSET: Vec3 = Vec3::new(-0.16, 0.34, 0.0);
 const WATER_SURFACE_MARGIN_M: f32 = 0.35;
 const PLAYER_RAGDOLL_FALL_VEL_Z: f32 = -6.5;
 const NEARBY_VEHICLE_ENTER_RADIUS_M: f32 = 3.2;
+// Extra reach (m) when chasing down a fleeing/escaped NPC so re-grabbing feels responsive.
+const FLEEING_GRAB_BONUS_M: f32 = 0.75;
 
 // Human shield damage absorption & cop hesitation tuning.
 const SHIELD_PLAYER_BULLET_MULT: f32 = 0.40;
@@ -157,9 +160,9 @@ const COP_HESITATION_PAUSE_MS: u32 = 650;
 
 // Timing constants.
 const TICK_INTERVAL_MS: u64 = 16;
-const POST_ACTION_COOLDOWN_MS: u64 = 350;
-const CONTROLLER_DEBOUNCE_MS: u64 = 250;
-const CHORD_SUPPRESS_TAIL_MS: u64 = 220;
+const POST_ACTION_COOLDOWN_MS: u64 = 150;
+const CONTROLLER_DEBOUNCE_MS: u64 = 180;
+const CHORD_SUPPRESS_TAIL_MS: u64 = 200;
 // The hostage has really left the hold (something detached them) this far (m) from the player.
 // The attached hostage's root does not sit at the attach offset (measured 0.67-0.71 m from the
 // offset point while still attached), so the hold is never judged by its offset.
@@ -358,6 +361,20 @@ impl ControllerInput {
             dpad_right: pad.is_button_down(PadButton::Right),
             dpad_left: pad.is_button_down(PadButton::Left),
             dpad_down: pad.is_button_down(PadButton::Down),
+        }
+    }
+
+    /// Maps GTA VI's `PAD_DEVICES[i] + 0x4A8` hardware button bitmask (populated from GameInput
+    /// before `CControl` disables or weapon-wheel context switches run) to [`ControllerInput`].
+    fn from_pad_device_bits(bits: u32) -> Self {
+        Self {
+            lb: (bits & (1 << 2)) != 0,
+            face_y: (bits & (1 << 4)) != 0,
+            face_b: (bits & (1 << 5)) != 0,
+            face_x: (bits & (1 << 7)) != 0,
+            dpad_right: (bits & (1 << 13)) != 0,
+            dpad_down: (bits & (1 << 14)) != 0,
+            dpad_left: (bits & (1 << 15)) != 0,
         }
     }
 
@@ -1015,6 +1032,204 @@ fn ensure_launcher_keybindings_seeded() {
 // Verified GTA VI 1.0.2.1 native wrappers
 // ---------------------------------------------------------------------------
 
+/// Verified GTA VI 1.0.2.1 `CControl` disabled-bypass query (`CTRL_VAL` flag `0x08` reads the raw
+/// control action value even while `DISABLE_CONTROL_ACTION` is active, so suppressing `ENTER` /
+/// `RELOAD` / `JUMP` while `L1/LB` is held never blinds our own `L1/LB + Face` chord detector).
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct DisabledControlSites {
+    get: usize,
+    lookup: usize,
+    resolve: usize,
+    state: usize,
+    val: usize,
+}
+
+#[cfg(not(test))]
+const CTRL_GET_RVA: u32 = 0x00B1_B030;
+#[cfg(not(test))]
+const CTRL_GET_SIG: [u8; 12] = [
+    0x83, 0xF9, 0x01, 0x74, 0x0B, 0x85, 0xC9, 0x75, 0x0E, 0xB1, 0x01, 0xE9,
+];
+#[cfg(not(test))]
+const CTRL_LOOKUP_RVA: u32 = 0x00B1_B050;
+#[cfg(not(test))]
+const CTRL_LOOKUP_SIG: [u8; 12] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD6,
+];
+#[cfg(not(test))]
+const CTRL_RESOLVE_RVA: u32 = 0x0501_BDA0;
+#[cfg(not(test))]
+const CTRL_RESOLVE_SIG: [u8; 12] = [
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x89, 0xC8, 0x44, 0x0F, 0xB6, 0x4C,
+];
+#[cfg(not(test))]
+const CTRL_STATE_RVA: u32 = 0x0501_BC50;
+#[cfg(not(test))]
+const CTRL_STATE_SIG: [u8; 12] = [
+    0x48, 0x85, 0xC9, 0x74, 0x0D, 0xF6, 0x81, 0x58, 0x01, 0x00, 0x00, 0x02,
+];
+#[cfg(not(test))]
+const CTRL_VAL_RVA: u32 = 0x04DB_8640;
+#[cfg(not(test))]
+const CTRL_VAL_SIG: [u8; 12] = [
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0x44, 0x89, 0xC6,
+];
+
+#[cfg(not(test))]
+fn verify_site(rva: u32, sig: &[u8]) -> Option<usize> {
+    let at = game_addr(rva);
+    let r = sys::query(at)?;
+    if !r.readable() || at.checked_add(sig.len())? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    let code = unsafe { core::slice::from_raw_parts(at as *const u8, sig.len()) };
+    (code == sig).then_some(at)
+}
+
+#[cfg(not(test))]
+fn rd_usize_checked(addr: usize) -> Option<usize> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(8)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    Some(unsafe { (addr as *const usize).read() })
+}
+
+#[cfg(not(test))]
+fn rd_u8_checked(addr: usize) -> Option<u8> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let r = sys::query(addr)?;
+    if !r.readable() || addr.checked_add(1)? > r.base.checked_add(r.size)? {
+        return None;
+    }
+    // SAFETY: committed, readable, and within queried region bounds.
+    Some(unsafe { (addr as *const u8).read() })
+}
+
+#[cfg(not(test))]
+fn verify_disabled_control_sites() -> Option<DisabledControlSites> {
+    Some(DisabledControlSites {
+        get: verify_site(CTRL_GET_RVA, &CTRL_GET_SIG)?,
+        lookup: verify_site(CTRL_LOOKUP_RVA, &CTRL_LOOKUP_SIG)?,
+        resolve: verify_site(CTRL_RESOLVE_RVA, &CTRL_RESOLVE_SIG)?,
+        state: verify_site(CTRL_STATE_RVA, &CTRL_STATE_SIG)?,
+        val: verify_site(CTRL_VAL_RVA, &CTRL_VAL_SIG)?,
+    })
+}
+
+#[cfg(not(test))]
+fn read_disabled_control_value_impl(sites: DisabledControlSites, ctrl_hash: u32) -> f32 {
+    // SAFETY: all 5 function prologues verified once via `verify_site`; pointers on `CControl`
+    // are bounds-checked via `rd_*_checked` before invoking on the game thread.
+    unsafe {
+        let get_ctrl: extern "C" fn(i32) -> usize = core::mem::transmute(sites.get);
+        let c = get_ctrl(0);
+        if c < 0x10000 {
+            return 0.0;
+        }
+        let Some(arr_ptr) = rd_usize_checked(c.wrapping_add(0x308)) else {
+            return 0.0;
+        };
+        let Some(arr_flag) = rd_u8_checked(c.wrapping_add(0x2A45)) else {
+            return 0.0;
+        };
+        if arr_ptr < 0x10000 {
+            return 0.0;
+        }
+        let lookup: extern "C" fn(usize, *mut [u8; 4], u32) = core::mem::transmute(sites.lookup);
+        let mut slot = [0u8; 4];
+        lookup(c.wrapping_add(0x2C0), &mut slot, ctrl_hash);
+        let idx = u16::from_le_bytes([slot[0], slot[1]]) as u32;
+        let flag = slot[2];
+
+        let resolve: extern "C" fn(usize, u8, *mut usize, u32, u8) =
+            core::mem::transmute(sites.resolve);
+        let mut action = 0usize;
+        resolve(arr_ptr, arr_flag, &mut action, idx, flag);
+
+        let get_state: extern "C" fn(usize) -> usize = core::mem::transmute(sites.state);
+        let state = get_state(action);
+        if state < 0x10000 {
+            return 0.0;
+        }
+        let get_val: extern "C" fn(usize, u32, u32) -> f32 = core::mem::transmute(sites.val);
+        let v = get_val(state, 0, 0x08);
+        if v.is_finite() {
+            v.abs().clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Verified GTA VI 1.0.2.1 static `PAD_DEVICES` layout (`PadDevice::Update` at `0x007A_4150`
+/// writes hardware buttons at `+0x4A8` before `CControl` action disables or weapon-wheel context
+/// switches run, so `L1/LB + Face Buttons` works across every controller runtime).
+#[cfg(not(test))]
+const PAD_DEVICES_RVA: u32 = 0x09AB_1CE0;
+#[cfg(not(test))]
+const PAD_DEVICE_COUNT: usize = 4;
+#[cfg(not(test))]
+const PAD_DEVICE_STRIDE: usize = 0x4B0;
+#[cfg(not(test))]
+const PAD_DEVICE_VTABLE_RVA: u32 = 0x065F_1CC0;
+#[cfg(not(test))]
+const PAD_DEVICE_CONNECTED: usize = 0x28;
+#[cfg(not(test))]
+const PAD_DEVICE_BUTTONS: usize = 0x4A8;
+
+/// Reads live physical pad buttons directly from GTA VI's `PAD_DEVICES` array (vtable-verified
+/// and region-checked). Works on DualSense/Xbox across every runtime even while `CControl`
+/// actions are suppressed or the weapon wheel is active.
+#[cfg(not(test))]
+fn read_game_pad_devices_input() -> ControllerInput {
+    let vtable = game_addr(PAD_DEVICE_VTABLE_RVA);
+    let base = game_addr(PAD_DEVICES_RVA);
+    let mut bits = 0u32;
+    for i in 0..PAD_DEVICE_COUNT {
+        let Some(dev) = base.checked_add(i * PAD_DEVICE_STRIDE) else {
+            break;
+        };
+        let Some(r) = sys::query(dev) else {
+            continue;
+        };
+        let Some(end) = dev.checked_add(PAD_DEVICE_STRIDE) else {
+            continue;
+        };
+        let Some(r_end) = r.base.checked_add(r.size) else {
+            continue;
+        };
+        if !r.readable() || end > r_end {
+            continue;
+        }
+        // SAFETY: `dev..dev+0x4B0` is verified committed & readable; vtable check validates the
+        // `PadDevice` instance before reading connected and button-mask fields.
+        unsafe {
+            if core::ptr::read_volatile(dev as *const usize) != vtable {
+                continue;
+            }
+            if core::ptr::read_volatile((dev + PAD_DEVICE_CONNECTED) as *const u8) != 1 {
+                continue;
+            }
+            bits |= core::ptr::read_volatile((dev + PAD_DEVICE_BUTTONS) as *const u32);
+        }
+    }
+    ControllerInput::from_pad_device_bits(bits)
+}
+
+#[cfg(test)]
+fn read_game_pad_devices_input() -> ControllerInput {
+    ControllerInput::default()
+}
+
 struct Natives {
     resolved: bool,
     shoot_ignore: Option<usize>,
@@ -1024,6 +1239,8 @@ struct Natives {
     collision: Option<usize>,
     block_events: Option<usize>,
     clear_events: Option<usize>,
+    #[cfg(not(test))]
+    ctrl_sites: Option<DisabledControlSites>,
 }
 
 impl Natives {
@@ -1037,6 +1254,8 @@ impl Natives {
             collision: None,
             block_events: None,
             clear_events: None,
+            #[cfg(not(test))]
+            ctrl_sites: None,
         }
     }
 
@@ -1059,8 +1278,16 @@ impl Natives {
         self.collision = find(HASH_SET_ENTITY_COLLISION);
         self.block_events = find(HASH_SET_BLOCKING_OF_NON_TEMPORARY_EVENTS);
         self.clear_events = find(HASH_CLEAR_PED_EVENTS);
+        #[cfg(not(test))]
+        {
+            self.ctrl_sites = verify_disabled_control_sites();
+        }
+        #[cfg(not(test))]
+        let dis_ctrl = self.ctrl_sites.is_some();
+        #[cfg(test)]
+        let dis_ctrl = false;
         viper::log!(
-            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} block_events={} clear_events={}",
+            "hostage-shield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} block_events={} clear_events={} dis_ctrl={dis_ctrl}",
             self.shoot_ignore.is_some(),
             self.shoot_basic.is_some(),
             self.attach.is_some(),
@@ -1069,6 +1296,22 @@ impl Natives {
             self.block_events.is_some(),
             self.clear_events.is_some()
         );
+    }
+
+    fn read_disabled_control_value(&mut self, ctrl: Control) -> f32 {
+        #[cfg(not(test))]
+        {
+            self.ensure();
+            let Some(sites) = self.ctrl_sites else {
+                return 0.0;
+            };
+            read_disabled_control_value_impl(sites, ctrl.hash())
+        }
+        #[cfg(test)]
+        {
+            let _ = ctrl;
+            0.0
+        }
     }
 
     /// `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, toggle)`: prevents ambient shocking/agitation/
@@ -1295,9 +1538,22 @@ fn disarm_hostage(ped: &Ped<'_>) -> DisarmReport {
     }
 }
 
+/// Neutral non-companion relationship group assigned to the held hostage while grabbed.
+///
+/// Using a neutral civilian group (`CIVMALE` / `CIVFEMALE`) instead of `RelationshipGroup::PLAYER`
+/// removes hostility on police officers WITHOUT triggering RAGE's companion friendly-fire gun
+/// lock-out when the player aims and shoots past the hostage at other targets!
+/// (`SET_BLOCKING_OF_NON_TEMPORARY_EVENTS` keeps the hostage from fleeing or fighting.)
+fn held_hostage_group(g: &Game<'_>) -> Option<RelationshipGroup> {
+    ["CIVMALE", "CIVFEMALE"]
+        .iter()
+        .map(|n| RelationshipGroup::from_name(n))
+        .find(|grp| g.has_relationship_group(*grp))
+}
+
 /// The relationship group a released hostage goes back to. The game has no way to read a ped's
 /// group, so it is picked from how they treated the player before the grab (when the game has the
-/// group; otherwise they stay with the player's).
+/// group; otherwise they stay neutral).
 fn release_group(g: &Game<'_>, was_hostile: bool) -> Option<RelationshipGroup> {
     let names: &[&str] = if was_hostile { &["HATES_PLAYER", "CIVMALE"] } else { &["CIVMALE"] };
     names.iter().map(|n| RelationshipGroup::from_name(n)).find(|grp| g.has_relationship_group(*grp))
@@ -1559,9 +1815,24 @@ fn has_nearby_vehicle(g: &Game<'_>, pos: Vec3, max_dist_m: f32) -> bool {
     false
 }
 
+/// Computes effective grab reach: grants a small chase bonus (`+0.75m`) when grabbing an
+/// actively fleeing NPC so chasing down an escaped/released hostage and pressing Grab connects.
+fn effective_grab_range_m(base_range_m: f32, target_is_fleeing: bool) -> f32 {
+    if target_is_fleeing {
+        base_range_m + FLEEING_GRAB_BONUS_M
+    } else {
+        base_range_m
+    }
+}
+
+fn ctrl_down(g: &Game<'_>, natives: &mut Natives, ctrl: Control) -> bool {
+    controls::pressed(g, ctrl) || natives.read_disabled_control_value(ctrl) > 0.25
+}
+
 fn player_hold_block_reason(
     g: &Game<'_>,
     me: &Ped<'_>,
+    natives: &mut Natives,
     check_enter_input: bool,
 ) -> Option<HoldBlockReason> {
     let alive = me.is_alive() && me.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive;
@@ -1582,10 +1853,11 @@ fn player_hold_block_reason(
     // the walk-up / mount animation.
     let enter_input_near_vehicle = if check_enter_input && !viper::host::any_menu_blocking() {
         let enter_pressed = controls::pressed(g, controls::ENTER);
-        let lb_held = controls::pressed(g, CTRL_LB_HELD)
-            || controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
-            || controls::pressed(g, CTRL_SELECT_WEAPON)
-            || controls::pressed(g, CTRL_FRONTEND_LB);
+        let lb_held = read_game_pad_devices_input().lb
+            || ctrl_down(g, natives, CTRL_LB_HELD)
+            || ctrl_down(g, natives, CTRL_OPEN_WHEEL_MENU)
+            || ctrl_down(g, natives, CTRL_SELECT_WEAPON)
+            || ctrl_down(g, natives, CTRL_FRONTEND_LB);
         enter_pressed
             && !lb_held
             && pos.is_some_and(|p| has_nearby_vehicle(g, p, NEARBY_VEHICLE_ENTER_RADIUS_M))
@@ -1606,8 +1878,8 @@ fn player_hold_block_reason(
     })
 }
 
-fn is_player_able_to_hold(g: &Game<'_>, me: &Ped<'_>) -> bool {
-    player_hold_block_reason(g, me, false).is_none()
+fn is_player_able_to_hold(g: &Game<'_>, me: &Ped<'_>, natives: &mut Natives) -> bool {
+    player_hold_block_reason(g, me, natives, false).is_none()
 }
 
 fn find_closest_grabbable_ped<'g>(
@@ -1619,10 +1891,13 @@ fn find_closest_grabbable_ped<'g>(
     let my_addr = me.entity().address();
     let my_pos = me.position().ok()?;
     let partner_addr = secondary_partner_addr(g, my_addr);
-    let nearby = g.nearby_peds(max_range_m + 0.5).ok()?;
+    let search_radius = max_range_m + FLEEING_GRAB_BONUS_M + 1.0;
+    let candidates = g
+        .nearby_peds(search_radius)
+        .unwrap_or_else(|_| g.peds());
 
     let mut best: Option<(f32, Ped<'g>)> = None;
-    for ped in nearby {
+    for ped in candidates {
         let addr = ped.entity().address();
         let is_player = addr == my_addr;
         let is_alive = ped.is_alive()
@@ -1634,6 +1909,10 @@ fn find_closest_grabbable_ped<'g>(
             .position()
             .map(|p| my_pos.distance(p))
             .unwrap_or(f32::MAX);
+        let is_fleeing = ped
+            .task_of(TaskKind::FLEE)
+            .is_ok_and(|t| t.status(g).is_active());
+        let reach = effective_grab_range_m(max_range_m, is_fleeing);
 
         if !is_ped_eligible_for_grab(
             is_player,
@@ -1643,7 +1922,7 @@ fn find_closest_grabbable_ped<'g>(
             is_partner,
             protect_partner,
             dist,
-            max_range_m,
+            reach,
         ) {
             continue;
         }
@@ -1747,7 +2026,11 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     }
 
     let me = g.player()?;
-    if !is_player_able_to_hold(g, &me) {
+    if let Some(reason) = {
+        let mut st = state.borrow_mut();
+        player_hold_block_reason(g, &me, &mut st.natives, false)
+    } {
+        viper::log!("hostage-shield v{MOD_VERSION}: grab blocked ({reason:?})");
         let _ = g.notify("Hostage Shield: must be alive and on foot.");
         return Ok(());
     }
@@ -1797,6 +2080,10 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     {
         let mut st = state.borrow_mut();
         if !st.sm.grab(addr, slot, now) {
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: grab skipped by state machine (phase={:?})",
+                st.sm.phase
+            );
             if let Some(orig) = player_bullet_mult {
                 let _ = me.set_damage_multiplier(DamageType::BULLET, orig);
             }
@@ -1817,11 +2104,15 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         st.facial.set_preset(FacialPreset::Surprised);
     }
 
-    // Pacify the hostage once, block non-temporary events (so ambient gunshots, sirens, bumps,
+    // Pacify the hostage once, move them into a neutral non-companion group (`CIVMALE`, NOT
+    // `RelationshipGroup::PLAYER`, so aiming/shooting past a police officer never triggers RAGE's
+    // friendly-fire gun block!), block non-temporary events (so ambient gunshots, sirens, bumps,
     // and reactions in task tree slot 2 never hijack the hold), flush any queued events, then
-    // attach them once in front of the player.
+    // attach them once in front-left of the player.
     let _ = target.set_can_ragdoll(false);
-    let _ = target.set_relationship_group(RelationshipGroup::PLAYER);
+    if let Some(grp) = held_hostage_group(g) {
+        let _ = target.set_relationship_group(grp);
+    }
     if let Ok(th) = target.handle() {
         let mut st = state.borrow_mut();
         st.natives.set_blocking_of_non_temporary_events(th, true);
@@ -2010,41 +2301,43 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
 // Controller Polling (PS5 DualSense + Xbox XInput + GTA VI Native Controls)
 // ---------------------------------------------------------------------------
 
-fn read_native_controller_input(g: &Game<'_>) -> ControllerInput {
+fn read_native_controller_input(g: &Game<'_>, natives: &mut Natives) -> ControllerInput {
     ControllerInput {
-        lb: controls::pressed(g, CTRL_LB_HELD)
-            || controls::pressed(g, CTRL_OPEN_WHEEL_MENU)
-            || controls::pressed(g, CTRL_SELECT_WEAPON)
-            || controls::pressed(g, CTRL_FRONTEND_LB),
-        face_y: controls::pressed(g, controls::ENTER) || controls::pressed(g, CTRL_FRONTEND_Y),
-        face_b: controls::pressed(g, controls::RELOAD)
-            || controls::pressed(g, CTRL_MELEE_ATTACK_LIGHT)
-            || controls::pressed(g, CTRL_MELEE_ATTACK)
-            || controls::pressed(g, CTRL_FRONTEND_CANCEL),
-        face_x: controls::pressed(g, controls::JUMP)
-            || controls::pressed(g, CTRL_MELEE_BLOCK)
-            || controls::pressed(g, CTRL_FRONTEND_X),
-        dpad_right: controls::pressed(g, controls::CONTEXT)
-            || controls::pressed(g, CTRL_FRONTEND_RIGHT),
-        dpad_left: controls::pressed(g, CTRL_DETONATE)
-            || controls::pressed(g, CTRL_FRONTEND_LEFT),
-        dpad_down: controls::pressed(g, CTRL_CHARACTER_WHEEL)
-            || controls::pressed(g, CTRL_HUD_SPECIAL)
-            || controls::pressed(g, CTRL_FRONTEND_DOWN),
+        lb: ctrl_down(g, natives, CTRL_LB_HELD)
+            || ctrl_down(g, natives, CTRL_OPEN_WHEEL_MENU)
+            || ctrl_down(g, natives, CTRL_SELECT_WEAPON)
+            || ctrl_down(g, natives, CTRL_FRONTEND_LB),
+        face_y: ctrl_down(g, natives, controls::ENTER)
+            || ctrl_down(g, natives, CTRL_FRONTEND_Y),
+        // Note: intentionally excludes `INPUT_MELEE_ATTACK` (which shares R2/RT Shoot on pads!).
+        face_b: ctrl_down(g, natives, controls::RELOAD)
+            || ctrl_down(g, natives, CTRL_MELEE_ATTACK_LIGHT)
+            || ctrl_down(g, natives, CTRL_FRONTEND_CANCEL),
+        face_x: ctrl_down(g, natives, controls::JUMP)
+            || ctrl_down(g, natives, CTRL_MELEE_BLOCK)
+            || ctrl_down(g, natives, CTRL_FRONTEND_X),
+        dpad_right: ctrl_down(g, natives, controls::CONTEXT)
+            || ctrl_down(g, natives, CTRL_FRONTEND_RIGHT),
+        dpad_left: ctrl_down(g, natives, CTRL_DETONATE)
+            || ctrl_down(g, natives, CTRL_FRONTEND_LEFT),
+        dpad_down: ctrl_down(g, natives, CTRL_CHARACTER_WHEEL)
+            || ctrl_down(g, natives, CTRL_HUD_SPECIAL)
+            || ctrl_down(g, natives, CTRL_FRONTEND_DOWN),
     }
 }
 
 fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool) {
+    // Use targeted `controls::disable` (never `disable_with_related` on melee/shoot) so holding
+    // `L1/LB` never disables `INPUT_AIM` (L2/LT) or `INPUT_ATTACK` (R2/RT)!
     if suppress_wheel {
-        controls::disable_with_related(g, CTRL_OPEN_WHEEL_MENU);
-        controls::disable_with_related(g, CTRL_SELECT_WEAPON);
+        controls::disable(g, CTRL_OPEN_WHEEL_MENU);
+        controls::disable(g, CTRL_SELECT_WEAPON);
     }
-    controls::disable_with_related(g, controls::ENTER);
-    controls::disable_with_related(g, controls::RELOAD);
-    controls::disable_with_related(g, controls::JUMP);
-    controls::disable_with_related(g, CTRL_MELEE_ATTACK);
-    controls::disable_with_related(g, CTRL_MELEE_ATTACK_LIGHT);
-    controls::disable_with_related(g, CTRL_MELEE_BLOCK);
+    controls::disable(g, controls::ENTER);
+    controls::disable(g, controls::RELOAD);
+    controls::disable(g, controls::JUMP);
+    controls::disable(g, CTRL_MELEE_ATTACK_LIGHT);
+    controls::disable(g, CTRL_MELEE_BLOCK);
 }
 
 fn has_nearby_ped_candidate(g: &Game<'_>, me: &Ped<'_>, max_range_m: f32) -> bool {
@@ -2095,8 +2388,13 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
     let menu_blocking = viper::host::any_menu_blocking();
     let pad = pad::read_game_pad(now);
     let pad_input = ControllerInput::from_pad(&pad);
-    let native_input = read_native_controller_input(g);
-    let input = pad_input.merge(native_input);
+    let raw_pad_input = read_game_pad_devices_input();
+    let physical_pad = pad_input.merge(raw_pad_input);
+    let native_input = {
+        let mut st = state.borrow_mut();
+        read_native_controller_input(g, &mut st.natives)
+    };
+    let input = physical_pad.merge(native_input);
 
     // Suppress conflicting controls during the brief post-chord tail window.
     if !menu_blocking && now < suppress_until_ms {
@@ -2113,12 +2411,15 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
     // controls while holding L1/LB on foot near a target or while holding a hostage so chords feel crisp.
     if !menu_blocking && preset == ControllerPreset::LbFace && input.lb {
         if let Ok(me) = g.player() {
-            if is_player_able_to_hold(g, &me)
-                && (is_holding || has_nearby_ped_candidate(g, &me, grab_range_m))
+            let able = {
+                let mut st = state.borrow_mut();
+                is_player_able_to_hold(g, &me, &mut st.natives)
+            };
+            if able && (is_holding || has_nearby_ped_candidate(g, &me, grab_range_m + FLEEING_GRAB_BONUS_M))
             {
                 // Always suppress weapon wheel when physical pad LB is down (unaffected by native disable)
                 // or when a chord action just fired; always suppress face-button gameplay actions.
-                let suppress_wheel = pad_input.lb || action.is_some();
+                let suppress_wheel = physical_pad.lb || action.is_some();
                 suppress_lb_chord_controls(g, suppress_wheel);
             }
         }
@@ -2132,7 +2433,12 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
         match act {
             ControllerAction::GrabOrRelease => {
                 // Only attempt controller grab when on foot (avoid accidental D-Pad Right in cars).
-                if is_holding || g.player().is_ok_and(|me| is_player_able_to_hold(g, &me)) {
+                let can_act = is_holding
+                    || g.player().is_ok_and(|me| {
+                        let mut st = state.borrow_mut();
+                        is_player_able_to_hold(g, &me, &mut st.natives)
+                    });
+                if can_act {
                     action_grab_or_release(g, state)?;
                 }
             }
@@ -2272,16 +2578,29 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     };
 
-    if let Some(reason) = player_hold_block_reason(g, &me, true) {
+    if let Some(reason) = {
+        let mut st = state.borrow_mut();
+        player_hold_block_reason(g, &me, &mut st.natives, true)
+    } {
         if reason == HoldBlockReason::InOrEnteringVehicle {
             viper::log!(
                 "hostage-shield v{MOD_VERSION}: auto-released hostage (player entering/in vehicle)"
             );
             release_hostage_internal(g, state, true, Some("Hostage released."));
         } else {
+            viper::log!("hostage-shield v{MOD_VERSION}: auto-released hostage ({reason:?})");
             release_hostage_internal(g, state, true, Some("Hostage escaped!"));
         }
         return Ok(Flow::Continue);
+    }
+
+    // Explicitly keep Aim (`L2`/`RMB`) and Shoot (`R2`/`LMB`) enabled while holding a hostage
+    // (especially a police officer) so close-range cop proximity/surrender never locks out firing!
+    if !viper::host::any_menu_blocking() {
+        controls::enable(g, controls::AIM);
+        controls::enable(g, CTRL_ACCURATE_AIM);
+        controls::enable(g, controls::ATTACK);
+        controls::enable(g, CTRL_ATTACK2);
     }
 
     let Some(hostage) = find_live_ped(g, hostage_addr, hostage_slot) else {
@@ -2347,10 +2666,13 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             return Ok(Flow::Continue);
         }
 
-        // Re-assert pacification, relationship group, and no-ragdoll so police dispatch AI
-        // cannot flip the cop hostile mid-hold.
+        // Re-assert pacification, neutral non-companion relationship group (`CIVMALE`, NOT
+        // `PLAYER` so aiming/shooting other targets past a held cop is never blocked!), and
+        // no-ragdoll so police dispatch AI cannot flip the cop hostile mid-hold.
         let _ = hostage.set_can_ragdoll(false);
-        let _ = hostage.set_relationship_group(RelationshipGroup::PLAYER);
+        if let Some(grp) = held_hostage_group(g) {
+            let _ = hostage.set_relationship_group(grp);
+        }
         if let Ok(hh) = hostage.handle() {
             state
                 .borrow_mut()
@@ -3630,5 +3952,88 @@ mod tests {
         ));
         // Pending seat transition (e.g. driver seat 0) -> true.
         assert!(ped_vehcomp_is_in_or_entering(0, 0, 0));
+    }
+
+    #[test]
+    fn fleeing_npc_gets_chase_grab_reach_bonus() {
+        assert!(approx(effective_grab_range_m(3.5, false), 3.5, 1e-4));
+        assert!(approx(
+            effective_grab_range_m(3.5, true),
+            3.5 + FLEEING_GRAB_BONUS_M,
+            1e-4
+        ));
+        // A fleeing ped at 4.0m is grabbable with default 3.5m range thanks to the chase bonus.
+        let reach = effective_grab_range_m(3.5, true);
+        assert!(is_ped_eligible_for_grab(
+            false, true, true, false, false, true, 4.0, reach
+        ));
+        // Stationary ped at 4.0m still respects strict 3.5m range.
+        assert!(!is_ped_eligible_for_grab(
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            4.0,
+            effective_grab_range_m(3.5, false)
+        ));
+    }
+
+    #[test]
+    fn rapid_regrab_after_release_and_escape_works_within_200ms() {
+        let mut sm = HostageStateMachine::default();
+        let mut poll = ControllerPollState::default();
+        let lb_y = ControllerInput {
+            lb: true,
+            face_y: true,
+            ..Default::default()
+        };
+        let none = ControllerInput::default();
+
+        // Grab first hostage.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1_000),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert!(sm.grab(0x1111, 1, 1_000));
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, true, false, 1_050),
+            None
+        );
+
+        // Release hostage at t=2_000.
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2_000),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert_eq!(sm.release(2_000), Some((0x1111, 1)));
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 2_050),
+            None
+        );
+
+        // Re-grab fleeing/same ped just 200ms later (past 150ms cooldown & 180ms debounce)!
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 2_200),
+            Some(ControllerAction::GrabOrRelease)
+        );
+        assert!(sm.grab(0x1111, 1, 2_200));
+        assert!(sm.is_holding());
+    }
+
+    #[test]
+    fn pad_device_button_bits_map_all_hostage_chords() {
+        let lb_y = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 4));
+        assert!(lb_y.lb && lb_y.face_y && !lb_y.face_b && !lb_y.face_x);
+
+        let lb_b = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 5));
+        assert!(lb_b.lb && lb_b.face_b && !lb_b.face_y);
+
+        let lb_x = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 7));
+        assert!(lb_x.lb && lb_x.face_x && !lb_x.face_b);
+
+        let dpad = ControllerInput::from_pad_device_bits((1 << 13) | (1 << 14) | (1 << 15));
+        assert!(dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb);
     }
 }

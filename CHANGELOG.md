@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.13
+
+- **Fixed: aiming and shooting other targets while holding a police officer as hostage.** Held hostages now use a neutral non-companion relationship group (`CIVMALE`) instead of `RelationshipGroup::PLAYER` (which triggered friendly-fire weapon lock-out in front of the barrel), removed `INPUT_MELEE_ATTACK` (which shares `R2`/`RT` Shoot on controllers!) from both `face_b` and `L1/LB` chord suppression, switched chord suppression to targeted `controls::disable` while keeping `AIM`/`ATTACK` explicitly enabled during holds, and shifted the hold offset slightly left (`-0.16, 0.34, 0.0`) for a clear right-shoulder sightline past bulky police uniforms.
+- **Fixed: reliably re-grabbing fleeing NPCs or new hostages after releasing, throwing, or losing a hostage.** Added direct vtable-verified hardware button reads from GTA VI's `PAD_DEVICES` (`+0x4A8`) plus `CControl` disabled-bypass reads so suppressing `Enter Vehicle` / weapon wheel while holding `L1/LB` never blinds `L1/LB + Triangle/Y` on DualSense or Xbox controllers, reduced post-action cooldown (`350ms -> 150ms`) and controller debounce (`250ms -> 180ms`), and added a `+0.75m` chase reach bonus for actively fleeing NPCs.
+
 ## v0.1.12
 
 - **Fixed: automatically releases the hostage cleanly when mounting or entering any vehicle, bike, or scooter.** Previously, climbing onto a parked scooter/motorcycle or starting a vehicle-entry animation could keep the hostage attached to Jason's/Lucia's side until seating finished. The mod now detects vehicle entry immediately across `PED_COMPONENT_71` (`PED_VEHCOMP_ENTERING_VEHICLE` / `PED_VEHCOMP_PENDING_SEAT` / `PED_VEHCOMP_IN_VEHICLE`), `TaskKind::ENTER_VEHICLE` / `TaskKind::LEAVE_VEHICLE`, `Ped::vehicle()`, and pressing Enter Vehicle (`F` / `Triangle` / `Y` without `L1/LB`) beside a nearby vehicle, cleanly releasing the hostage before you mount.
