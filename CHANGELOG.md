@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.15
+
+- **Fixed: unable to re-grab the same NPC or police officer after they took damage, absorbed gunfire, or were thrown.**
+  - In GTA VI, taking any non-lethal hit (gunfire as a human shield, shove/throw damage, or police crossfire) moves a ped's `DeathState` from `Alive (0)` into the wounded-but-upright states `Other(1..=3)` while they still have positive health and remain standing or running. Previously, checking strict `== DeathState::Alive` caused wounded hostages to be dropped prematurely with `"Hostage is down."` and permanently excluded from re-grabbing (`"Hostage Shield: no human ped within 4.5m."`), and could also block wounded players from grabbing.
+  - Added dedicated standing/grabbable `DeathState` checks (`Alive` and wounded `Other(1..=3)` with `hp > 0`, plus recovering moving `Downed` peds with `hp > 0`, while strictly rejecting `Dying`/`Dead` and zero-HP corpses), extended the `+0.75m` chase reach bonus to any fleeing or fast-moving ped (`speed > 1.5 m/s`), ensured clean `detach` + `arm_ik::clear` before re-attaching the same ped, checked state-machine cooldown up front before disarming, fixed `action_execute_hostage` kill fallback for wounded hostages, and added diagnostic skip logging when no ped is found.
+
 ## v0.1.14
 
 - **Fixed: player arm deformation when grabbing or holding a running police officer.**

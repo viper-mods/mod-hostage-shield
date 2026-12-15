@@ -760,6 +760,40 @@ fn compute_hostage_anchor(
     )
 }
 
+/// Evaluates whether a ped's `DeathState` and health represent a living, standing ped.
+///
+/// In GTA VI (`GetPedDeathState`):
+/// - `0` (`Alive`): healthy and up.
+/// - `1..=3` (`Other(1..=3)`): wounded/injured intermediate states below `Downed` — the ped is
+///   still alive and upright (e.g. after absorbing gunfire as a human shield or being thrown).
+/// - `4` (`Downed`): incapacitated/downed (not dead).
+/// - `5` (`Dying`) / `6` (`Dead`): fatally wounded or dead (`DeathState::is_dead()`).
+fn is_ped_death_state_up(ds: DeathState, health: Option<i32>) -> bool {
+    if ds.is_dead() || matches!(ds, DeathState::Downed) || matches!(ds, DeathState::Other(v) if v >= 5) {
+        return false;
+    }
+    health.is_none_or(|hp| hp > 0)
+}
+
+/// Evaluates whether a target ped can be grabbed or re-grabbed as a hostage.
+///
+/// Accepts healthy (`Alive`) and wounded-but-standing (`Other(1..=3)`) peds, as well as a
+/// `Downed` ped who is back up and moving (`speed_mps > 0.4`) with positive health, while
+/// strictly rejecting dying/dead or zero-HP peds.
+fn is_ped_death_state_grabbable(ds: DeathState, health: Option<i32>, speed_mps: f32) -> bool {
+    if ds.is_dead() || matches!(ds, DeathState::Other(v) if v >= 5) {
+        return false;
+    }
+    if health.is_some_and(|hp| hp <= 0) {
+        return false;
+    }
+    match ds {
+        DeathState::Alive | DeathState::Other(1..=3) => true,
+        DeathState::Downed => speed_mps.is_finite() && speed_mps > 0.4,
+        DeathState::Dying | DeathState::Dead | DeathState::Other(_) => false,
+    }
+}
+
 /// Evaluates whether a candidate ped is eligible to be grabbed as a hostage.
 fn is_ped_eligible_for_grab(
     is_player: bool,
@@ -922,6 +956,12 @@ impl HostageStateMachine {
             HostagePhase::Idle | HostagePhase::Holding { .. } => {}
         }
         self.phase
+    }
+
+    /// Returns `true` if the state machine is ready to start a new grab at `now_ms`.
+    fn can_grab(&mut self, now_ms: u64) -> bool {
+        self.tick(now_ms);
+        self.phase == HostagePhase::Idle
     }
 
     /// Attempts to transition `Idle -> Holding`. Returns `false` if already holding or on cooldown.
@@ -1869,7 +1909,9 @@ fn player_hold_block_reason(
     natives: &mut Natives,
     check_enter_input: bool,
 ) -> Option<HoldBlockReason> {
-    let alive = me.is_alive() && me.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive;
+    let ds = me.death_state().unwrap_or(DeathState::Alive);
+    let hp = me.health().ok();
+    let alive = me.is_alive() && is_ped_death_state_up(ds, hp);
     let in_vehicle = me.vehicle().ok().flatten().is_some();
     let entering_vehicle_task = me
         .task_of(TaskKind::ENTER_VEHICLE)
@@ -1931,11 +1973,20 @@ fn find_closest_grabbable_ped<'g>(
         .unwrap_or_else(|_| g.peds());
 
     let mut best: Option<(f32, Ped<'g>)> = None;
+    let mut closest_skipped: Option<(f32, usize, DeathState, i32, bool, bool, bool)> = None;
     for ped in candidates {
         let addr = ped.entity().address();
         let is_player = addr == my_addr;
-        let is_alive = ped.is_alive()
-            && ped.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive;
+        if is_player {
+            continue;
+        }
+        let ds = ped.death_state().unwrap_or(DeathState::Alive);
+        let hp = ped.health().ok();
+        let speed = ped
+            .velocity()
+            .map(|v| arm_ik::sqrt_f32(v.x * v.x + v.y * v.y))
+            .unwrap_or(0.0);
+        let is_alive = ped.is_alive() && is_ped_death_state_grabbable(ds, hp, speed);
         let in_vehicle = ped.vehicle().ok().flatten().is_some();
         let is_partner = partner_addr.is_some_and(|pa| pa == addr)
             || ped.model().ok().is_some_and(is_protagonist_model);
@@ -1945,11 +1996,12 @@ fn find_closest_grabbable_ped<'g>(
             .unwrap_or(f32::MAX);
         let is_fleeing = ped
             .task_of(TaskKind::FLEE)
-            .is_ok_and(|t| t.status(g).is_active());
+            .is_ok_and(|t| t.status(g).is_active())
+            || speed > 1.5;
         let reach = effective_grab_range_m(max_range_m, is_fleeing);
 
         if !is_ped_eligible_for_grab(
-            is_player,
+            false,
             is_alive,
             true, // check native IS_PED_HUMAN only on distance-passing candidates
             in_vehicle,
@@ -1958,13 +2010,26 @@ fn find_closest_grabbable_ped<'g>(
             dist,
             reach,
         ) {
+            if dist <= search_radius && closest_skipped.is_none_or(|s| dist < s.0) {
+                closest_skipped = Some((dist, addr, ds, hp.unwrap_or(-1), in_vehicle, true, is_partner));
+            }
             continue;
         }
         if !is_ped_human(g, &ped) {
+            if dist <= search_radius && closest_skipped.is_none_or(|s| dist < s.0) {
+                closest_skipped = Some((dist, addr, ds, hp.unwrap_or(-1), in_vehicle, false, is_partner));
+            }
             continue;
         }
         if best.as_ref().is_none_or(|(d, _)| dist < *d) {
             best = Some((dist, ped));
+        }
+    }
+    if best.is_none() {
+        if let Some((dist, addr, ds, hp, in_veh, human, partner)) = closest_skipped {
+            viper::log!(
+                "hostage-shield v{MOD_VERSION}: no grabbable ped (closest skipped addr={addr:#x} dist={dist:.2}m ds={ds:?} hp={hp} veh={in_veh} human={human} partner={partner})"
+            );
         }
     }
     best.map(|(_, p)| p)
@@ -2079,13 +2144,21 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         )
     };
 
+    let now = g.now_ms();
+    if !state.borrow_mut().sm.can_grab(now) {
+        viper::log!(
+            "hostage-shield v{MOD_VERSION}: grab skipped by state machine cooldown (phase={:?})",
+            state.borrow().sm.phase
+        );
+        return Ok(());
+    }
+
     let Some(target) = find_closest_grabbable_ped(g, &me, range_m, protect_partner) else {
         let _ = g.notify(&format!("Hostage Shield: no human ped within {:.1}m.", range_m));
         let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
         return Ok(());
     };
 
-    let now = g.now_ms();
     let addr = target.entity().address();
     let slot = target.entity().slot();
     let hostage_can_ragdoll = target.can_ragdoll().unwrap_or(true);
@@ -2172,6 +2245,9 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let attached = match (target.handle(), me.handle()) {
         (Ok(th), Ok(mh)) => {
             let mut st = state.borrow_mut();
+            // Detach first so re-grabbing a previously attached/detached ped never inherits stale
+            // attachment state.
+            st.natives.detach(th);
             st.natives.set_collision(th, false);
             st.natives.attach(th, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO)
         }
@@ -2184,6 +2260,7 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
             let _ = target.entity().set_heading(my_heading);
         }
     }
+    arm_ik::clear();
     arm_ik::update(&me, &target, now, 0.0, HOSTAGE_HOLD_OFFSET, bone_world_pos);
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
@@ -2333,7 +2410,7 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
         };
 
         // Ensure lethal execution even if bullet hit detection was blocked by close capsule overlap.
-        if !fired || h.death_state().unwrap_or(DeathState::Alive) == DeathState::Alive {
+        if !fired || !h.death_state().is_ok_and(|d| d.is_dead()) {
             let _ = h.kill();
         }
     }
@@ -2655,9 +2732,16 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     };
 
-    if hostage.death_state().unwrap_or(DeathState::Alive) != DeathState::Alive
-        || is_ped_in_or_entering_vehicle(g, &hostage)
-    {
+    let h_ds = hostage.death_state().unwrap_or(DeathState::Alive);
+    let h_hp = hostage.health().ok();
+    let h_in_veh = is_ped_in_or_entering_vehicle(g, &hostage);
+    // Keep holding wounded-but-alive hostages (`Other(1..=3)` with `hp > 0`); only drop with
+    // "Hostage is down." when they are genuinely downed, dying/dead, zero-HP, or in a vehicle.
+    if !is_ped_death_state_up(h_ds, h_hp) || h_in_veh {
+        viper::log!(
+            "hostage-shield v{MOD_VERSION}: hostage down/unavailable (ds={h_ds:?} hp={:?} in_veh={h_in_veh})",
+            h_hp
+        );
         release_hostage_internal(g, state, false, Some("Hostage is down."));
         return Ok(Flow::Continue);
     }
@@ -4229,5 +4313,68 @@ mod tests {
         assert!(hostage_needs_task_reset(true, true, 0.0));
         // Residual sprint speed vs player -> immediate reset!
         assert!(hostage_needs_task_reset(true, false, 3.4));
+    }
+
+    #[test]
+    fn wounded_ped_death_states_remain_grabbable_and_held_while_dead_rejected() {
+        // Healthy (`Alive`) and intermediate wounded states (`Other(1..=3)`) with positive HP are
+        // up and grabbable (so a hostage who absorbs gunfire or gets thrown can be held/re-grabbed).
+        for ds in [
+            DeathState::Alive,
+            DeathState::Other(1),
+            DeathState::Other(2),
+            DeathState::Other(3),
+        ] {
+            assert!(is_ped_death_state_up(ds, Some(120)), "ds={ds:?} should be up");
+            assert!(
+                is_ped_death_state_grabbable(ds, Some(120), 0.0),
+                "ds={ds:?} should be grabbable"
+            );
+            // Zero-HP corpses are never up or grabbable even before death_state flips.
+            assert!(!is_ped_death_state_up(ds, Some(0)));
+            assert!(!is_ped_death_state_grabbable(ds, Some(0), 0.0));
+        }
+
+        // Motionless `Downed` is not up/grabbable, while a downed ped who stood back up and is
+        // jogging away with positive HP (`speed > 0.4`) can still be re-grabbed.
+        assert!(!is_ped_death_state_up(DeathState::Downed, Some(40)));
+        assert!(!is_ped_death_state_grabbable(DeathState::Downed, Some(40), 0.0));
+        assert!(is_ped_death_state_grabbable(DeathState::Downed, Some(40), 1.8));
+        assert!(!is_ped_death_state_grabbable(DeathState::Downed, Some(0), 1.8));
+
+        // Dying, Dead, and high unknown death states are strictly rejected.
+        for ds in [DeathState::Dying, DeathState::Dead, DeathState::Other(7)] {
+            assert!(!is_ped_death_state_up(ds, Some(100)));
+            assert!(!is_ped_death_state_grabbable(ds, Some(100), 2.0));
+        }
+    }
+
+    #[test]
+    fn regrab_same_ped_multiple_times_in_a_row() {
+        let mut sm = HostageStateMachine::default();
+        let same_addr = 0x2222_0000usize;
+        let same_slot = 42u32;
+
+        // 1st grab -> release
+        assert!(sm.can_grab(1_000));
+        assert!(sm.grab(same_addr, same_slot, 1_000));
+        assert_eq!(sm.release(2_000), Some((same_addr, same_slot)));
+        assert!(!sm.can_grab(2_050)); // within 100ms cooldown
+
+        // 2nd grab of the EXACT same ped -> throw
+        assert!(sm.can_grab(2_160));
+        assert!(sm.grab(same_addr, same_slot, 2_160));
+        assert_eq!(sm.throw(3_000), Some((same_addr, same_slot)));
+
+        // 3rd grab of the EXACT same ped -> release
+        assert!(sm.can_grab(3_160));
+        assert!(sm.grab(same_addr, same_slot, 3_160));
+        assert!(sm.is_holding());
+        assert_eq!(sm.release(4_000), Some((same_addr, same_slot)));
+
+        // 4th grab of the EXACT same ped succeeds cleanly
+        assert!(sm.can_grab(4_160));
+        assert!(sm.grab(same_addr, same_slot, 4_160));
+        assert!(sm.is_holding());
     }
 }
