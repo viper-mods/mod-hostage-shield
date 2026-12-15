@@ -163,16 +163,50 @@ const TICK_INTERVAL_MS: u64 = 16;
 const POST_ACTION_COOLDOWN_MS: u64 = 150;
 const CONTROLLER_DEBOUNCE_MS: u64 = 180;
 const CHORD_SUPPRESS_TAIL_MS: u64 = 200;
-// The hostage has really left the hold (something detached them) this far (m) from the player.
-// The attached hostage's root does not sit at the attach offset (measured 0.67-0.71 m from the
-// offset point while still attached), so the hold is never judged by its offset.
-const HOLD_LOST_M: f32 = 2.0;
+// A running/crouching police officer drifting beyond this distance (m) from the player's hold
+// slot is immediately re-snapped & re-locked without counting as a full break-free tug.
+const HOLD_SNAP_DRIFT_M: f32 = 0.85;
+// The hostage has genuinely pulled away (detachment / AI tug) beyond this distance (m).
+const HOLD_LOST_M: f32 = 1.45;
 // Maximum distance at which a native police/AI tug can still be resisted & pulled back into hold;
 // beyond this (e.g., teleport/vehicle knockback), release cleanly.
 const REATTACH_MAX_DIST_M: f32 = 8.0;
-// How often the hold is enforced (200 ms = 5 Hz so police/hostile AI cannot hijack a 1-second gap).
-const HOLD_CHECK_INTERVAL_MS: u64 = 200;
+// How often the hold is enforced (100 ms = 10 Hz so police dispatch / cover tasks cannot sprint
+// away or crouch behind the player between checks).
+const HOLD_CHECK_INTERVAL_MS: u64 = 100;
+// Relative ped-vs-player speed (m/s) that indicates residual sprint/locomotion velocity.
+const HOSTAGE_MAX_REL_SPEED_MPS: f32 = 1.8;
 const MENU_REFRESH_MS: u64 = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldDriftAction {
+    InSlot,
+    SnapReattach,
+    ResistedTug,
+    SeparatedRelease,
+}
+
+fn classify_hold_drift(away_m: f32) -> HoldDriftAction {
+    if !away_m.is_finite() || away_m > REATTACH_MAX_DIST_M {
+        HoldDriftAction::SeparatedRelease
+    } else if away_m > HOLD_LOST_M {
+        HoldDriftAction::ResistedTug
+    } else if away_m > HOLD_SNAP_DRIFT_M {
+        HoldDriftAction::SnapReattach
+    } else {
+        HoldDriftAction::InSlot
+    }
+}
+
+fn hostage_needs_task_reset(
+    stand_still_active: bool,
+    hostile_or_move_task: bool,
+    rel_speed_mps: f32,
+) -> bool {
+    hostile_or_move_task
+        || !stand_still_active
+        || (rel_speed_mps.is_finite() && rel_speed_mps > HOSTAGE_MAX_REL_SPEED_MPS)
+}
 
 // Hostage struggle / escape-resistance tuning.
 const STRUGGLE_WARN_THRESHOLD: f32 = 0.75;
@@ -2119,6 +2153,21 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         st.natives.clear_ped_events(th);
     }
     let _ = target.clear_tasks();
+    // Kill any residual sprint/flee velocity and snap the target upright into the front-left hold
+    // slot BEFORE attaching so a mid-sprint police officer doesn't lag 1 m behind while arm IK
+    // blends in.
+    let _ = target.entity().set_velocity(Vec3::ZERO);
+    if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+        let snap_pos = compute_hostage_anchor(
+            my_pos,
+            my_heading,
+            HOSTAGE_HOLD_OFFSET.y,
+            HOSTAGE_HOLD_OFFSET.x,
+            HOSTAGE_HOLD_OFFSET.z,
+        );
+        let _ = target.entity().set_position(snap_pos);
+        let _ = target.entity().set_heading(my_heading);
+    }
     let _ = target.stand_still(None);
     let attached = match (target.handle(), me.handle()) {
         (Ok(th), Ok(mh)) => {
@@ -2129,15 +2178,13 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
         _ => false,
     };
     if !attached {
-        // No attach native: put them in front of the player once (the old behaviour without the
-        // per-frame fight).
         if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
             let anchor = compute_hostage_anchor(my_pos, my_heading, HOSTAGE_FORWARD_OFFSET_M, 0.0, 0.0);
             let _ = target.entity().set_position(anchor);
             let _ = target.entity().set_heading(my_heading);
         }
     }
-    arm_ik::update(&me, &target, 0.0, HOSTAGE_HOLD_OFFSET, bone_world_pos);
+    arm_ik::update(&me, &target, now, 0.0, HOSTAGE_HOLD_OFFSET, bone_world_pos);
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
     let preset = state.borrow().config.controller_preset;
@@ -2658,7 +2705,8 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             (Ok(h), Ok(m)) => h.distance(m),
             _ => 0.0,
         };
-        if away > REATTACH_MAX_DIST_M {
+        let drift = classify_hold_drift(away);
+        if drift == HoldDriftAction::SeparatedRelease {
             viper::log!(
                 "hostage-shield v{MOD_VERSION}: hostage separated ({away:.2} m away); released"
             );
@@ -2697,62 +2745,127 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             }
         }
 
-        if away > HOLD_LOST_M {
-            // Something (e.g. a police melee/arrest task or physics bump) briefly detached or
-            // tugged the hostage past `HOLD_LOST_M`. Resist it based on `EscapeDifficulty`!
-            let tug_outcome = state.borrow_mut().resistance.on_resisted_tug(now, difficulty);
-            match tug_outcome {
-                EscapeOutcome::BreakFreeAndReverse => {
-                    trigger_hostage_reversal(g, state, &me, &hostage, elapsed_s);
-                    return Ok(Flow::Continue);
-                }
-                EscapeOutcome::WarnStruggling => {
-                    let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
-                    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
-                }
-                EscapeOutcome::Hold => {}
-            }
-            if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
-                let mut st = state.borrow_mut();
-                st.natives.clear_ped_events(hh);
-                st.natives.set_collision(hh, false);
-                st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
-            }
-            let _ = hostage.clear_tasks();
-            let _ = hostage.stand_still(None);
-            viper::log!(
-                "hostage-shield v{MOD_VERSION}: resisted hostage tug ({away:.2} m, difficulty={}, struggle={:.2})",
-                difficulty.label(),
-                state.borrow().resistance.struggle
-            );
-        } else {
-            // Only intervene on tasks if combat, shooting, fleeing, or chasing somehow preempted
-            // `stand_still` (never blindly restart tasks or re-attach during a clean hold).
-            let hostile_task = hostage
-                .task_of(TaskKind::FIGHT)
-                .is_ok_and(|t| t.status(g).is_active())
-                || hostage
-                    .task_of(TaskKind::FLEE)
-                    .is_ok_and(|t| t.status(g).is_active())
-                || hostage
-                    .task_of(TaskKind::SHOOT)
-                    .is_ok_and(|t| t.status(g).is_active())
-                || hostage
-                    .task_of(TaskKind::GO_TO_ENTITY)
-                    .is_ok_and(|t| t.status(g).is_active());
-            if hostile_task {
-                if let Ok(hh) = hostage.handle() {
-                    state.borrow_mut().natives.clear_ped_events(hh);
+        match drift {
+            HoldDriftAction::ResistedTug => {
+                // Something (e.g. a police melee/arrest/cover task or physics bump) pulled the
+                // hostage past `HOLD_LOST_M`. Resist it based on `EscapeDifficulty` and re-lock!
+                let tug_outcome = state.borrow_mut().resistance.on_resisted_tug(now, difficulty);
+                match tug_outcome {
+                    EscapeOutcome::BreakFreeAndReverse => {
+                        trigger_hostage_reversal(g, state, &me, &hostage, elapsed_s);
+                        return Ok(Flow::Continue);
+                    }
+                    EscapeOutcome::WarnStruggling => {
+                        let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+                        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+                    }
+                    EscapeOutcome::Hold => {}
                 }
                 let _ = hostage.clear_tasks();
+                let _ = hostage.entity().set_velocity(Vec3::ZERO);
+                if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+                    let snap_pos = compute_hostage_anchor(
+                        my_pos,
+                        my_heading,
+                        HOSTAGE_HOLD_OFFSET.y,
+                        HOSTAGE_HOLD_OFFSET.x,
+                        HOSTAGE_HOLD_OFFSET.z,
+                    );
+                    let _ = hostage.entity().set_position(snap_pos);
+                    let _ = hostage.entity().set_heading(my_heading);
+                }
+                if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
+                    let mut st = state.borrow_mut();
+                    st.natives.clear_ped_events(hh);
+                    st.natives.set_collision(hh, false);
+                    st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
+                }
+                let _ = hostage.stand_still(None);
+                viper::log!(
+                    "hostage-shield v{MOD_VERSION}: resisted hostage tug ({away:.2} m, difficulty={}, struggle={:.2})",
+                    difficulty.label(),
+                    state.borrow().resistance.struggle
+                );
+            }
+            HoldDriftAction::SnapReattach => {
+                // A running/crouching police officer drifted out of the tight hold slot (`0.85..1.45 m`)
+                // due to police dispatch/cover locomotion. Immediately zero momentum and re-lock
+                // cleanly into the hold slot without penalizing escape resistance.
+                let _ = hostage.clear_tasks();
+                let _ = hostage.entity().set_velocity(Vec3::ZERO);
+                if let (Ok(my_pos), Ok(my_heading)) = (me.position(), me.heading()) {
+                    let snap_pos = compute_hostage_anchor(
+                        my_pos,
+                        my_heading,
+                        HOSTAGE_HOLD_OFFSET.y,
+                        HOSTAGE_HOLD_OFFSET.x,
+                        HOSTAGE_HOLD_OFFSET.z,
+                    );
+                    let _ = hostage.entity().set_position(snap_pos);
+                    let _ = hostage.entity().set_heading(my_heading);
+                }
+                if let (Ok(hh), Ok(mh)) = (hostage.handle(), me.handle()) {
+                    let mut st = state.borrow_mut();
+                    st.natives.clear_ped_events(hh);
+                    st.natives.set_collision(hh, false);
+                    st.natives.attach(hh, mh, 0, HOSTAGE_HOLD_OFFSET, Vec3::ZERO);
+                }
                 let _ = hostage.stand_still(None);
             }
+            HoldDriftAction::InSlot => {
+                // Stop ANY police dispatch, cover, crouch, flee, or movement task that preempted
+                // `STAND_STILL` (never blindly restart tasks while `STAND_STILL` is cleanly active).
+                let stand_still_active = hostage
+                    .task_of(TaskKind::STAND_STILL)
+                    .is_ok_and(|t| t.status(g).is_active());
+                let hostile_or_move_task = hostage
+                    .task_of(TaskKind::FIGHT)
+                    .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::FLEE)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::SHOOT)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::GO_TO_ENTITY)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::GO_TO)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::GO_STRAIGHT_TO)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::FOLLOW)
+                        .is_ok_and(|t| t.status(g).is_active())
+                    || hostage
+                        .task_of(TaskKind::WANDER)
+                        .is_ok_and(|t| t.status(g).is_active());
+                let rel_speed = match (hostage.velocity(), me.velocity()) {
+                    (Ok(hv), Ok(mv)) => {
+                        let d = hv - mv;
+                        arm_ik::sqrt_f32(d.x * d.x + d.y * d.y)
+                    }
+                    _ => 0.0,
+                };
+                if hostage_needs_task_reset(stand_still_active, hostile_or_move_task, rel_speed) {
+                    if let Ok(hh) = hostage.handle() {
+                        state.borrow_mut().natives.clear_ped_events(hh);
+                    }
+                    let _ = hostage.clear_tasks();
+                    let _ = hostage.entity().set_velocity(Vec3::ZERO);
+                    let _ = hostage.stand_still(None);
+                }
+            }
+            HoldDriftAction::SeparatedRelease => {}
         }
     }
 
     // 3. Wrap Jason's / Lucia's left arm smoothly around the hostage's neck/upper chest via the
-    //    frame-synchronized `crSkeleton_UpdateObjects` detour (zero flicker, right arm untouched).
-    arm_ik::update(&me, &hostage, elapsed_s, HOSTAGE_HOLD_OFFSET, bone_world_pos);
+    //    frame-synchronized `crSkeleton_UpdateObjects` detour (anatomically clamped & smoothly
+    //    blended out on player sprint/stumble or running-hostage lag; right arm untouched).
+    arm_ik::update(&me, &hostage, now, elapsed_s, HOSTAGE_HOLD_OFFSET, bone_world_pos);
 
     // 4. Frightened face on the hostage.
     {
@@ -3715,19 +3828,20 @@ mod tests {
         let neck_world = Vec3::new(99.64, 199.90, 10.46);
         let r_clav_world = Vec3::new(99.64, 200.04, 10.42);
 
-        let (hand_t, pole_t) = arm_ik::compute_hostage_arm_targets(
+        let (hand_t, pole_t, in_env) = arm_ik::compute_hostage_arm_targets(
             player_pos,
             basis,
             Some(neck_world),
             Some(r_clav_world),
             HOSTAGE_HOLD_OFFSET,
         );
+        assert!(in_env);
         // In player object space, hand target sits forward (+Y > 0.35) and slightly right of hostage neck.
         assert!(hand_t[1] > 0.35 && hand_t[1] < 0.55);
         assert!(hand_t[0] > -0.10 && hand_t[0] < 0.20);
         assert!(hand_t[2] > 0.30 && hand_t[2] < 0.50);
-        // Elbow pole sits out to player's left (-X < -0.25).
-        assert!(pole_t[0] < -0.25);
+        // Elbow pole sits out to player's left (-X < -0.22).
+        assert!(pole_t[0] < -0.22);
     }
 
     #[test]
@@ -4035,5 +4149,85 @@ mod tests {
 
         let dpad = ControllerInput::from_pad_device_bits((1 << 13) | (1 << 14) | (1 << 15));
         assert!(dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb);
+    }
+
+    #[test]
+    fn arm_ik_rejects_running_or_behind_cop_and_blends_out_on_sprint_or_stumble() {
+        let player_pos = Vec3::new(0.0, 0.0, 10.0);
+        let basis = math::basis(0.0); // Facing North (+Y), right = +X, up = +Z.
+
+        // Running/crouching cop lagging 1.1 m left and 0.4 m behind player's back.
+        let behind_neck = Vec3::new(-1.10, -0.40, 10.05);
+        let (hand_t, pole_t, in_env) = arm_ik::compute_hostage_arm_targets(
+            player_pos,
+            basis,
+            Some(behind_neck),
+            None,
+            HOSTAGE_HOLD_OFFSET,
+        );
+        assert!(!in_env, "cop behind player must be flagged out-of-envelope");
+        // Must fall back to clean front-left hold slot rather than pulling behind player's back.
+        assert!(hand_t[1] >= 0.24, "hand_t.y={} must stay in front", hand_t[1]);
+        assert!(pole_t[1] >= 0.14, "pole_t.y={} must stay forward", pole_t[1]);
+
+        // Smooth blend-out when hostage is out-of-envelope or > 0.80 m away.
+        let b_lag = arm_ik::compute_arm_ik_blend(1.0, 0.05, 1.0, 1.15, false, 0.5, 0.0, 1.0);
+        assert!(b_lag < 0.6, "IK must rapidly blend out when cop lags (got {b_lag})");
+
+        // Smooth blend-out when player sprints (> 3.6 m/s) or stumbles/tilts (up_z < 0.88).
+        let b_sprint = arm_ik::compute_arm_ik_blend(1.0, 0.10, 1.0, 0.40, true, 5.2, 0.0, 1.0);
+        assert!(b_sprint <= 0.01, "IK must blend out during player sprint (got {b_sprint})");
+        let b_tilt = arm_ik::compute_arm_ik_blend(1.0, 0.10, 1.0, 0.40, true, 1.0, 0.0, 0.72);
+        assert!(b_tilt <= 0.01, "IK must blend out during stumble/tilt (got {b_tilt})");
+
+        // Smooth blend back in once player steadies and hostage is settled in front hold slot.
+        let b_steady = arm_ik::compute_arm_ik_blend(0.0, 0.10, 0.5, 0.40, true, 1.2, 0.0, 0.99);
+        assert!(b_steady > 0.4, "IK must blend back in smoothly once settled (got {b_steady})");
+    }
+
+    #[test]
+    fn arm_ik_shoulder_clamping_and_anti_flip_prevent_backward_twist() {
+        let shoulder = [-0.20, 0.02, 0.42];
+        // Even an extreme backward/low target gets clamped strictly in front of live shoulder.
+        let (ch, cp) = arm_ik::clamp_targets_to_shoulder(
+            shoulder,
+            [-0.90, -0.80, -0.50],
+            [-1.20, -0.90, -0.60],
+        );
+        assert!(ch[1] >= shoulder[1] + 0.14);
+        assert!(cp[0] <= shoulder[0] - 0.16);
+        assert!(cp[1] >= shoulder[1] - 0.04);
+
+        let sol = arm_ik::solve_two_bone_ik(shoulder, ch, cp, 0.30, 0.28).expect("valid solve");
+        let du = arm_ik::sqrt_f32(
+            (sol.elbow_pos[0] - shoulder[0]) * (sol.elbow_pos[0] - shoulder[0])
+                + (sol.elbow_pos[1] - shoulder[1]) * (sol.elbow_pos[1] - shoulder[1])
+                + (sol.elbow_pos[2] - shoulder[2]) * (sol.elbow_pos[2] - shoulder[2]),
+        );
+        let dl = arm_ik::sqrt_f32(
+            (sol.hand_pos[0] - sol.elbow_pos[0]) * (sol.hand_pos[0] - sol.elbow_pos[0])
+                + (sol.hand_pos[1] - sol.elbow_pos[1]) * (sol.hand_pos[1] - sol.elbow_pos[1])
+                + (sol.hand_pos[2] - sol.elbow_pos[2]) * (sol.hand_pos[2] - sol.elbow_pos[2]),
+        );
+        assert!(approx(du, 0.30, 1e-3), "upper bone length must stay exact");
+        assert!(approx(dl, 0.28, 1e-3), "lower bone length must stay exact");
+        assert!(sol.elbow_pos[1] >= shoulder[1] - 0.14, "elbow must never bend behind torso");
+    }
+
+    #[test]
+    fn running_cop_drift_classification_and_task_reset_guard() {
+        assert_eq!(classify_hold_drift(0.42), HoldDriftAction::InSlot);
+        assert_eq!(classify_hold_drift(1.10), HoldDriftAction::SnapReattach);
+        assert_eq!(classify_hold_drift(1.80), HoldDriftAction::ResistedTug);
+        assert_eq!(classify_hold_drift(9.50), HoldDriftAction::SeparatedRelease);
+
+        // Clean stand_still with low relative speed -> no task reset spam.
+        assert!(!hostage_needs_task_reset(true, false, 0.2));
+        // Police dispatch cover/crouch task preempted stand_still -> immediate reset!
+        assert!(hostage_needs_task_reset(false, false, 0.3));
+        // Explicit hostile/locomotion task -> immediate reset!
+        assert!(hostage_needs_task_reset(true, true, 0.0));
+        // Residual sprint speed vs player -> immediate reset!
+        assert!(hostage_needs_task_reset(true, false, 3.4));
     }
 }

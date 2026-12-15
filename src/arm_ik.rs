@@ -5,12 +5,15 @@
 //! animation job threads (`AnimJob_SkeletonUpdate -> crSkeleton_UpdateObjects`), causing the pose
 //! to flicker against the game's fresh animation or compound on skipped animation frames.
 //!
-//! By detouring `crSkeleton_UpdateObjects` (`RVA 0x04DA_5740`) and running our analytical 2-bone
-//! left-arm IK right after the original function computes fresh `m_Object` transforms for the
-//! player skeleton:
+//! By detouring `crSkeleton_UpdateObjects` (`RVA 0x04DA_5740`) and running our anatomically-clamped,
+//! twist-safe analytical 2-bone left-arm IK right after the original function computes fresh
+//! `m_Object` transforms for the player skeleton:
 //! - every rendered frame starts from RAGE9's clean animated pose (zero flicker, zero drift);
 //! - Jason's / Lucia's left upper arm, forearm, hand, roll bones, and fingers wrap around the
 //!   hostage's neck/upper chest while preserving exact bone lengths (zero mesh stretching);
+//! - shoulder-relative anatomical bounds, forward-elbow enforcement, anti-flip twist damping, and
+//!   smooth blend-out during player sprint/stumble or running-hostage lag eliminate backward/twisted
+//!   arm deformation;
 //! - the right arm, spine, head, and legs remain 100% untouched for native aiming and shooting.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +32,20 @@ const SKEL_UPDATE_PROLOGUE: [u8; 19] = [
 ];
 
 /// Smooth blend-in duration (seconds) when wrapping the left arm around a newly grabbed hostage.
-const ARM_BLEND_IN_SECS: f32 = 0.18;
+const ARM_BLEND_IN_SECS: f32 = 0.22;
+/// Slew rate (per second) when smoothly engaging the arm wrap.
+const BLEND_IN_RATE: f32 = 5.5;
+/// Faster slew rate (per second) when smoothly releasing the arm wrap on sprint/stumble/lag.
+const BLEND_OUT_RATE: f32 = 10.0;
+
+/// Maximum hostage separation (m) allowed while keeping full left-arm wrap active.
+pub const MAX_IK_HOSTAGE_DIST_M: f32 = 0.80;
+/// Maximum player horizontal speed (m/s) before smoothly blending out left-arm IK during sprints.
+pub const MAX_IK_PLAYER_SPEED_MPS: f32 = 3.6;
+/// Maximum player vertical speed (m/s) before blending out IK during jumps/falls/stumbles.
+pub const MAX_IK_PLAYER_VEL_Z_MPS: f32 = 1.8;
+/// Minimum entity up-vector Z component (~28 deg max tilt) before blending out IK during stumbles/rolls.
+pub const MIN_IK_PLAYER_UP_Z: f32 = 0.88;
 
 /// Maximum primary skeleton bones supported by our stack-allocated dirty bitset (16 * 64 = 1024).
 const MAX_PRIMARY_BONES: usize = 1024;
@@ -58,6 +74,7 @@ static ELBOW_POLE_BITS: [AtomicU32; 3] = [
     AtomicU32::new(0),
 ];
 static BLEND_BITS: AtomicU32 = AtomicU32::new(0);
+static LAST_UPDATE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Telemetry counters for diagnostics & headless live verification.
 static APPLIED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +94,7 @@ static LAST_ELBOW_OBJ_BITS: [AtomicU32; 3] = [
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sqrt_f32(x: f32) -> f32 {
+pub fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
@@ -139,6 +156,15 @@ fn v3_finite(a: [f32; 3]) -> bool {
     a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
 }
 
+#[inline]
+fn quat_is_valid(q: [f32; 4]) -> bool {
+    if !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite()) {
+        return false;
+    }
+    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    (0.95..=1.05).contains(&n2)
+}
+
 /// Shortest-arc unit quaternion rotating unit direction `from` onto unit direction `to`.
 pub fn quat_from_to(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     let Some(u) = v3_norm(from) else {
@@ -152,11 +178,12 @@ pub fn quat_from_to(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
         return quat_identity();
     }
     if dot < -0.999_99 {
-        // Anti-parallel: pick any orthogonal axis.
-        let ortho = if u[0].abs() < 0.8 {
-            [1.0, 0.0, 0.0]
+        // Anti-parallel: pick a consistent anatomical vertical axis so left-arm swing stays
+        // horizontal instead of flipping over the shoulder.
+        let ortho = if u[2].abs() < 0.8 {
+            [0.0, 0.0, 1.0]
         } else {
-            [0.0, 1.0, 0.0]
+            [1.0, 0.0, 0.0]
         };
         let axis = v3_norm(v3_cross(u, ortho)).unwrap_or([0.0, 0.0, 1.0]);
         return [axis[0], axis[1], axis[2], 0.0];
@@ -172,8 +199,29 @@ pub struct TwoBoneIkSolution {
     pub hand_pos: [f32; 3],
 }
 
+/// Clamps `(hand_target, elbow_pole)` relative to the live animated `shoulder` position so the
+/// left arm stays strictly inside natural forward-left anatomical wrap bounds even when the
+/// player leans, crouches, aims, or walks on stairs.
+pub fn clamp_targets_to_shoulder(
+    shoulder: [f32; 3],
+    hand_target: [f32; 3],
+    elbow_pole: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let clamped_hand = [
+        hand_target[0].clamp(shoulder[0] - 0.10, shoulder[0] + 0.44),
+        hand_target[1].clamp(shoulder[1] + 0.14, shoulder[1] + 0.54),
+        hand_target[2].clamp(shoulder[2] - 0.24, shoulder[2] + 0.16),
+    ];
+    let clamped_pole = [
+        elbow_pole[0].clamp(shoulder[0] - 0.48, shoulder[0] - 0.16),
+        elbow_pole[1].clamp(shoulder[1] - 0.04, shoulder[1] + 0.36),
+        elbow_pole[2].clamp(shoulder[2] - 0.28, shoulder[2] + 0.04),
+    ];
+    (clamped_hand, clamped_pole)
+}
+
 /// Solves exact 2-bone analytical IK (law of cosines) for `(shoulder -> elbow -> hand)` while
-/// strictly preserving `len_upper` and `len_lower` (zero limb stretching).
+/// strictly preserving `len_upper` and `len_lower` (zero limb stretching, never hyper-extended).
 pub fn solve_two_bone_ik(
     shoulder: [f32; 3],
     hand_target: [f32; 3],
@@ -186,8 +234,8 @@ pub fn solve_two_bone_ik(
         || !v3_finite(pole_point)
         || !len_upper.is_finite()
         || !len_lower.is_finite()
-        || len_upper <= 0.05
-        || len_lower <= 0.05
+        || !(0.12..=0.55).contains(&len_upper)
+        || !(0.12..=0.55).contains(&len_lower)
     {
         return None;
     }
@@ -196,8 +244,8 @@ pub fn solve_two_bone_ik(
     let raw_dist = v3_len(to_target);
     let dir = v3_norm(to_target)?;
 
-    let min_reach = (len_upper - len_lower).abs() + 0.03;
-    let max_reach = (len_upper + len_lower) * 0.985;
+    let min_reach = (len_upper - len_lower).abs() + 0.05;
+    let max_reach = (len_upper + len_lower) * 0.94;
     if max_reach <= min_reach {
         return None;
     }
@@ -214,7 +262,7 @@ pub fn solve_two_bone_ik(
     let pole_vec = v3_sub(pole_point, shoulder);
     let pole_proj = v3_sub(pole_vec, v3_scale(dir, v3_dot(pole_vec, dir)));
     let bend_dir = v3_norm(pole_proj).unwrap_or_else(|| {
-        // Fallback plane: out to character's left (-X) / down (-Z).
+        // Fallback plane: out to character's left (-X) / slightly down (-Z).
         let fallback = [-1.0, 0.0, -0.35];
         let fp = v3_sub(fallback, v3_scale(dir, v3_dot(fallback, dir)));
         v3_norm(fp).unwrap_or([-1.0, 0.0, 0.0])
@@ -232,16 +280,81 @@ pub fn solve_two_bone_ik(
     })
 }
 
-/// Computes `(hand_target, elbow_pole)` in the player's entity-local (object) space
-/// (`+X = right`, `+Y = forward`, `+Z = up`, origin = player entity origin) so Jason's / Lucia's
-/// left forearm wraps cleanly across the front of the hostage's neck/upper chest.
+/// Returns `true` when `neck_obj` (hostage's live neck in player object space) sits cleanly inside
+/// the upright front-left hold envelope (never behind the player's back or crouched at their feet).
+pub fn is_hostage_neck_in_hold_envelope(neck_obj: [f32; 3]) -> bool {
+    v3_finite(neck_obj)
+        && (-0.58..=0.28).contains(&neck_obj[0])
+        && (0.12..=0.72).contains(&neck_obj[1])
+        && (0.12..=0.78).contains(&neck_obj[2])
+}
+
+/// Computes the next smooth left-arm IK blend `[0.0, 1.0]`:
+/// - smoothly ramps up over `ARM_BLEND_IN_SECS` when the player is upright/walking/aiming and the
+///   hostage is settled cleanly inside the front hold envelope;
+/// - smoothly blends OUT (`-> 0.0`) whenever the player sprints, falls/stumbles/tilts, or a
+///   running/lagging hostage momentarily drifts outside the hold envelope (preventing any
+///   twisted or chicken-wing arm deformation).
+pub fn compute_arm_ik_blend(
+    prev_blend: f32,
+    dt_s: f32,
+    elapsed_s: f32,
+    hostage_dist_m: f32,
+    hostage_in_envelope: bool,
+    player_horiz_speed: f32,
+    player_vel_z: f32,
+    player_up_z: f32,
+) -> f32 {
+    let prev = if prev_blend.is_finite() {
+        prev_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dt = if dt_s.is_finite() {
+        dt_s.clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+
+    let hold_stable = hostage_in_envelope
+        && hostage_dist_m.is_finite()
+        && hostage_dist_m <= MAX_IK_HOSTAGE_DIST_M
+        && player_horiz_speed.is_finite()
+        && player_horiz_speed <= MAX_IK_PLAYER_SPEED_MPS
+        && player_vel_z.is_finite()
+        && player_vel_z.abs() <= MAX_IK_PLAYER_VEL_Z_MPS
+        && player_up_z.is_finite()
+        && player_up_z >= MIN_IK_PLAYER_UP_Z;
+
+    let target = if hold_stable {
+        let raw_t = (elapsed_s / ARM_BLEND_IN_SECS).clamp(0.0, 1.0);
+        raw_t * raw_t * (3.0 - 2.0 * raw_t)
+    } else {
+        0.0
+    };
+
+    if target > prev {
+        (prev + dt * BLEND_IN_RATE).min(target)
+    } else {
+        (prev - dt * BLEND_OUT_RATE).max(target)
+    }
+}
+
+/// Computes `(hand_target, elbow_pole, hostage_in_envelope)` in the player's entity-local (object)
+/// space (`+X = right`, `+Y = forward`, `+Z = up`, origin = player entity origin) so Jason's /
+/// Lucia's left forearm wraps cleanly across the front of the hostage's neck/upper chest.
+///
+/// If the hostage's live bones are outside the upright front-left hold envelope (e.g., on the
+/// first ticks after grabbing a sprinting/crouching police officer), falls back to the canonical
+/// `fallback_hold_offset` and reports `hostage_in_envelope = false` so the arm never chases a
+/// lagging bone behind the player's back.
 pub fn compute_hostage_arm_targets(
     player_pos: Vec3,
     player_basis: [Vec3; 3],
     hostage_neck_world: Option<Vec3>,
     hostage_r_clav_world: Option<Vec3>,
     fallback_hold_offset: Vec3,
-) -> ([f32; 3], [f32; 3]) {
+) -> ([f32; 3], [f32; 3], bool) {
     let [right, fwd, up] = player_basis;
     let to_obj = |w: Vec3| -> [f32; 3] {
         let d = w - player_pos;
@@ -252,35 +365,42 @@ pub fn compute_hostage_arm_targets(
         ]
     };
 
-    // Anchor on the hostage's live neck / right collarbone if available, else derive from the
-    // hold offset at typical RAGE9 pelvis-relative neck height (~+0.44 m above entity origin).
-    let neck_obj = hostage_neck_world
-        .map(to_obj)
-        .filter(|v| v3_finite(*v))
-        .unwrap_or([fallback_hold_offset.x, fallback_hold_offset.y, 0.44]);
+    let (neck_obj, in_envelope) = match hostage_neck_world.map(to_obj) {
+        Some(v) if is_hostage_neck_in_hold_envelope(v) => (v, true),
+        Some(_) => ([fallback_hold_offset.x, fallback_hold_offset.y, 0.44], false),
+        None => ([fallback_hold_offset.x, fallback_hold_offset.y, 0.44], true),
+    };
 
-    let r_clav_obj = hostage_r_clav_world
-        .map(to_obj)
-        .filter(|v| v3_finite(*v))
-        .unwrap_or([neck_obj[0] + 0.14, neck_obj[1], neck_obj[2] - 0.04]);
+    let r_clav_obj = if in_envelope {
+        hostage_r_clav_world
+            .map(to_obj)
+            .filter(|v| {
+                v3_finite(*v)
+                    && v3_len(v3_sub(*v, neck_obj)) <= 0.35
+                    && v[1] >= 0.14
+            })
+            .unwrap_or([neck_obj[0] + 0.14, neck_obj[1], neck_obj[2] - 0.04])
+    } else {
+        [neck_obj[0] + 0.14, neck_obj[1], neck_obj[2] - 0.04]
+    };
 
-    // Place Jason's left hand on the front-right side of the hostage's upper chest / collarbone
-    // so his forearm sweeps across the front of the hostage's throat/chest.
+    // Place Jason's / Lucia's left hand on the front-right side of the hostage's upper chest /
+    // collarbone so the forearm sweeps cleanly across the front of the hostage's throat/chest.
     let hand_target = [
-        (neck_obj[0] * 0.35 + r_clav_obj[0] * 0.65 + 0.03).clamp(-0.30, 0.35),
-        (neck_obj[1] * 0.50 + r_clav_obj[1] * 0.50 + 0.08).clamp(0.18, 0.58),
-        (neck_obj[2] * 0.60 + r_clav_obj[2] * 0.40 - 0.03).clamp(0.10, 0.65),
+        (neck_obj[0] * 0.35 + r_clav_obj[0] * 0.65 + 0.03).clamp(-0.22, 0.30),
+        (neck_obj[1] * 0.50 + r_clav_obj[1] * 0.50 + 0.08).clamp(0.24, 0.54),
+        (neck_obj[2] * 0.60 + r_clav_obj[2] * 0.40 - 0.03).clamp(0.22, 0.58),
     ];
 
-    // Elbow pole sits out to Jason's left and forward of his shoulder, slightly below neck height,
-    // ensuring the upper arm clears the hostage's left shoulder and bends cleanly across the front.
+    // Elbow pole sits out to the player's left and forward of the shoulder plane, slightly below
+    // neck height, ensuring the upper arm clears the hostage's left shoulder cleanly.
     let elbow_pole = [
-        (neck_obj[0] - 0.34).clamp(-0.65, -0.18),
-        (neck_obj[1] - 0.04).clamp(0.10, 0.50),
-        (neck_obj[2] - 0.14).clamp(-0.05, 0.50),
+        (neck_obj[0] - 0.32).clamp(-0.60, -0.22),
+        (neck_obj[1] - 0.02).clamp(0.14, 0.46),
+        (neck_obj[2] - 0.14).clamp(0.08, 0.46),
     ];
 
-    (hand_target, elbow_pole)
+    (hand_target, elbow_pole, in_envelope)
 }
 
 // ---------------------------------------------------------------------------
@@ -327,9 +447,10 @@ fn object_addr(buf: usize, active: usize, slot: usize) -> usize {
     buf + (active + 1 + slot) * nm::TRANSFORM_V_SIZE
 }
 
-/// Applies analytical 2-bone IK to `(upper_bone -> forearm_bone -> hand_bone)` directly in a
-/// `crSkeleton::m_Buffer` whose `m_Object` transforms were just computed, then propagates all
-/// descendant bones (wrist, roll bones, fingers, sleeves) using `parents[0..parent_count]`.
+/// Applies anatomically-clamped, twist-safe analytical 2-bone IK to
+/// `(upper_bone -> forearm_bone -> hand_bone)` directly in a `crSkeleton::m_Buffer` whose
+/// `m_Object` transforms were just computed, then propagates all descendant bones (wrist, roll
+/// bones, fingers, sleeves) using `parents[0..parent_count]`.
 ///
 /// Returns `(elbow_pos, hand_pos)` on success. Zero heap allocations.
 pub unsafe fn apply_left_arm_ik_to_buffer(
@@ -350,6 +471,7 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
         || active > MAX_ACTIVE_BONES
         || total == 0
         || total > MAX_ACTIVE_BONES
+        || !blend.is_finite()
         || blend <= 0.001
     {
         return None;
@@ -366,20 +488,53 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
     let f_loc = unsafe { rd::<TransformV>(local_addr(buf, f_slot)) };
     let h_loc = unsafe { rd::<TransformV>(local_addr(buf, h_slot)) };
 
+    if !quat_is_valid(u_obj.rot) || !quat_is_valid(f_loc.rot) || !quat_is_valid(h_loc.rot) {
+        return None;
+    }
+
     let shoulder = [u_obj.trans[0], u_obj.trans[1], u_obj.trans[2]];
     let cur_elbow = [f_obj_orig.trans[0], f_obj_orig.trans[1], f_obj_orig.trans[2]];
     let cur_hand = [h_obj_orig.trans[0], h_obj_orig.trans[1], h_obj_orig.trans[2]];
 
     let len_upper = v3_len(v3_sub(cur_elbow, shoulder));
     let len_lower = v3_len(v3_sub(cur_hand, cur_elbow));
-    let sol = solve_two_bone_ik(shoulder, hand_target, elbow_pole, len_upper, len_lower)?;
+
+    // Clamp target & elbow pole strictly relative to the live animated shoulder position so
+    // crouching, leaning, or aiming can never bend the left arm backward behind the torso.
+    let (clamped_hand, clamped_pole) = clamp_targets_to_shoulder(shoulder, hand_target, elbow_pole);
+    let sol = solve_two_bone_ik(shoulder, clamped_hand, clamped_pole, len_upper, len_lower)?;
+
+    // Reject any degenerate solve that would push the elbow significantly behind the shoulder plane.
+    if sol.elbow_pos[1] < shoulder[1] - 0.14 {
+        return None;
+    }
 
     // 1. Rotate upper arm in object space so elbow aligns with `sol.elbow_pos`.
+    //    Anti-flip guard: if the base animation swung the arm far backward (sprint backswing /
+    //    stumble, `dot < -0.35`), attenuate effective blend smoothly instead of rotating 180 deg
+    //    around an arbitrary twist axis that pinches the shoulder/sleeve mesh.
     let cur_u_dir = v3_sub(cur_elbow, shoulder);
     let new_u_dir = v3_sub(sol.elbow_pos, shoulder);
-    let dq_u = quat_slerp(quat_identity(), quat_from_to(cur_u_dir, new_u_dir), blend);
-    u_obj.rot = quat_normalize(quat_mul(dq_u, u_obj.rot));
-    unsafe { wr(object_addr(buf, active, u_slot), u_obj) };
+    let u_dot = match (v3_norm(cur_u_dir), v3_norm(new_u_dir)) {
+        (Some(a), Some(b)) => v3_dot(a, b).clamp(-1.0, 1.0),
+        _ => return None,
+    };
+    let anti_flip = if u_dot < -0.35 {
+        ((u_dot + 0.85) / 0.50).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let eff_blend = blend * anti_flip;
+    if eff_blend <= 0.001 {
+        return None;
+    }
+
+    let dq_u = quat_slerp(quat_identity(), quat_from_to(cur_u_dir, new_u_dir), eff_blend);
+    let new_u_rot = quat_normalize(quat_mul(dq_u, u_obj.rot));
+    if !quat_is_valid(new_u_rot) {
+        return None;
+    }
+    u_obj.rot = new_u_rot;
 
     // 2. Recompute forearm object transform from updated upper arm, then rotate forearm so hand
     //    aligns with `sol.hand_pos`.
@@ -391,12 +546,28 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
         elbow_now,
     );
     let new_l_dir = v3_sub(sol.hand_pos, elbow_now);
-    let dq_l = quat_slerp(quat_identity(), quat_from_to(cur_l_dir, new_l_dir), blend);
-    f_obj.rot = quat_normalize(quat_mul(dq_l, f_obj.rot));
-    unsafe { wr(object_addr(buf, active, f_slot), f_obj) };
+    let dq_l = quat_slerp(quat_identity(), quat_from_to(cur_l_dir, new_l_dir), eff_blend);
+    let new_f_rot = quat_normalize(quat_mul(dq_l, f_obj.rot));
+    if !quat_is_valid(new_f_rot) {
+        return None;
+    }
+    f_obj.rot = new_f_rot;
 
-    // 3. Recompute hand object transform immediately (covers rigs even if parent table is missing).
+    // 3. Recompute hand object transform and verify both segments preserved exact bone lengths
+    //    before committing anything to `m_Object`.
     let h_obj = TransformV::compose(f_obj, h_loc);
+    let final_hand = [h_obj.trans[0], h_obj.trans[1], h_obj.trans[2]];
+    if !v3_finite(elbow_now) || !v3_finite(final_hand) || !quat_is_valid(h_obj.rot) {
+        return None;
+    }
+    let post_upper = v3_len(v3_sub(elbow_now, shoulder));
+    let post_lower = v3_len(v3_sub(final_hand, elbow_now));
+    if (post_upper - len_upper).abs() > 0.03 || (post_lower - len_lower).abs() > 0.03 {
+        return None;
+    }
+
+    unsafe { wr(object_addr(buf, active, u_slot), u_obj) };
+    unsafe { wr(object_addr(buf, active, f_slot), f_obj) };
     unsafe { wr(object_addr(buf, active, h_slot), h_obj) };
 
     // 4. Propagate ALL descendants of `upper_bone` and `forearm_bone` (roll bones, wrist, fingers,
@@ -430,18 +601,18 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
                 ) {
                     let p_obj = unsafe { rd::<TransformV>(object_addr(buf, active, p_slot)) };
                     let c_loc = unsafe { rd::<TransformV>(local_addr(buf, c_slot)) };
-                    unsafe {
-                        wr(
-                            object_addr(buf, active, c_slot),
-                            TransformV::compose(p_obj, c_loc),
-                        );
+                    let mut composed = TransformV::compose(p_obj, c_loc);
+                    composed.rot = quat_normalize(composed.rot);
+                    if quat_is_valid(composed.rot) {
+                        unsafe {
+                            wr(object_addr(buf, active, c_slot), composed);
+                        }
                     }
                 }
             }
         }
     }
 
-    let final_hand = [h_obj.trans[0], h_obj.trans[1], h_obj.trans[2]];
     Some((elbow_now, final_hand))
 }
 
@@ -592,6 +763,7 @@ pub fn ensure_installed() -> bool {
 pub fn update(
     me: &Ped<'_>,
     hostage: &Ped<'_>,
+    now_ms: u64,
     elapsed_s: f32,
     fallback_hold_offset: Vec3,
     bone_world_fn: fn(&Ped<'_>, u32) -> Option<Vec3>,
@@ -627,30 +799,53 @@ pub fn update(
     let (Ok(my_pos), Ok(my_basis)) = (me.position(), me.basis()) else {
         return;
     };
+    let hostage_dist = hostage
+        .position()
+        .map(|hp| my_pos.distance(hp))
+        .unwrap_or(99.0);
+    let my_vel = me.velocity().unwrap_or(Vec3::ZERO);
+    let horiz_speed = sqrt_f32((my_vel.x * my_vel.x + my_vel.y * my_vel.y).max(0.0));
+    let up_z = my_basis[2].z;
+
     let h_neck = bone_world_fn(hostage, skel_bones::SKEL_NECK0)
         .or_else(|| bone_world_fn(hostage, skel_bones::SKEL_HEAD).map(|p| Vec3::new(p.x, p.y, p.z - 0.14)));
     let h_r_clav = bone_world_fn(hostage, skel_bones::SKEL_R_CLAVICLE)
         .or_else(|| bone_world_fn(hostage, skel_bones::SKEL_R_UPPER_ARM));
 
-    let (hand_target, elbow_pole) =
+    let (hand_target, elbow_pole, in_envelope) =
         compute_hostage_arm_targets(my_pos, my_basis, h_neck, h_r_clav, fallback_hold_offset);
 
-    // Smooth ease-out blend-in over ARM_BLEND_IN_SECS.
-    let raw_t = (elapsed_s / ARM_BLEND_IN_SECS).clamp(0.0, 1.0);
-    let blend = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+    let prev_ms = LAST_UPDATE_MS.swap(now_ms, Ordering::Relaxed);
+    let dt_s = if prev_ms == 0 || now_ms <= prev_ms {
+        0.016
+    } else {
+        (now_ms - prev_ms).min(250) as f32 * 0.001
+    };
+    let prev_blend = f32::from_bits(BLEND_BITS.load(Ordering::Relaxed));
+    let blend = compute_arm_ik_blend(
+        prev_blend,
+        dt_s,
+        elapsed_s,
+        hostage_dist,
+        in_envelope,
+        horiz_speed,
+        my_vel.z,
+        up_z,
+    );
 
     for i in 0..3 {
         HAND_TARGET_BITS[i].store(hand_target[i].to_bits(), Ordering::Relaxed);
         ELBOW_POLE_BITS[i].store(elbow_pole[i].to_bits(), Ordering::Relaxed);
     }
     BLEND_BITS.store(blend.to_bits(), Ordering::Relaxed);
-    ACTIVE.store(true, Ordering::Release);
+    ACTIVE.store(blend > 0.001, Ordering::Release);
 }
 
 /// Immediately disarms the left-arm wrap detour (zero residual pose on release/unload).
 pub fn clear() {
     ACTIVE.store(false, Ordering::Release);
     BLEND_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    LAST_UPDATE_MS.store(0, Ordering::Relaxed);
     TARGET_SKEL.store(0, Ordering::Relaxed);
 }
 

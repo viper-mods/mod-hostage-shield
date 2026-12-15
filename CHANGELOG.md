@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.14
+
+- **Fixed: player arm deformation when grabbing or holding a running police officer.**
+  - **Stop running/crouching police mid-hold**: On grab, immediately clears residual sprint velocity and snaps the target upright into the front-left hold slot before attaching. Tightened hold enforcement (`200 ms -> 100 ms`, `HOLD_SNAP_DRIFT_M = 0.85 m`, `HOLD_LOST_M = 1.45 m`) and added a full task/locomotion guard (`!STAND_STILL`, `GO_TO`, `GO_STRAIGHT_TO`, `FOLLOW`, `WANDER`, and relative speed check) so police dispatch/cover AI can no longer crouch-run beside or behind the player while held.
+  - **Anatomically-clamped, twist-safe left-arm IK**: Validates that the hostage's live neck sits inside the upright front-left hold envelope (never chasing a lagging/crouching cop behind the player's back), clamps hand/elbow targets relative to the live animated shoulder, adds an anti-flip twist guard on backward arm swings, validates bone lengths and unit quaternions before writing, and smoothly blends left-arm IK out during player sprints, stumbles, or rapid tilts.
+
 ## v0.1.13
 
 - **Fixed: aiming and shooting other targets while holding a police officer as hostage.** Held hostages now use a neutral non-companion relationship group (`CIVMALE`) instead of `RelationshipGroup::PLAYER` (which triggered friendly-fire weapon lock-out in front of the barrel), removed `INPUT_MELEE_ATTACK` (which shares `R2`/`RT` Shoot on controllers!) from both `face_b` and `L1/LB` chord suppression, switched chord suppression to targeted `controls::disable` while keeping `AIM`/`ATTACK` explicitly enabled during holds, and shifted the hold offset slightly left (`-0.16, 0.34, 0.0`) for a clear right-shoulder sightline past bulky police uniforms.
