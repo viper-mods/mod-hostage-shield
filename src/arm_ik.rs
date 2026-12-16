@@ -269,6 +269,8 @@ pub enum RightArmPose {
     KnockoutWindup,
     /// Whip right hand/gun sharply across into the hostage's temple for a non-lethal knockout.
     KnockoutStrike,
+    /// Push right arm crisply forward to shove/throw the hostage away.
+    ThrowShove,
 }
 
 /// Solves exact 2-bone analytical IK (law of cosines) for `(shoulder -> elbow -> hand)` while
@@ -518,6 +520,12 @@ pub fn compute_right_arm_finisher_targets(
                 (head_obj[2] - 0.03).clamp(0.36, 0.68),
             ];
             let pole = [0.44, 0.24, 0.40];
+            (hand, pole)
+        }
+        RightArmPose::ThrowShove => {
+            // Drive right hand briskly forward at chest height to shove the hostage away.
+            let hand = [0.06, 0.52, 0.44];
+            let pole = [0.44, 0.22, 0.34];
             (hand, pole)
         }
     }

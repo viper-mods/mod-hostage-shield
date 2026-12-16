@@ -139,12 +139,13 @@ const SOUND_NO: u32 = 0x9437_2832;
 
 // Verified GTA VI 1.0.2.1 `IS_PED_ARMED` flag for firearms (1 = melee, 2 = guns, 4 = thrown).
 const IS_PED_ARMED_GUNS: u32 = 2;
-// `joaat("WEAPON_UNARMED")`: blunt/melee attribution for non-lethal knockout strikes.
-const WEAPON_UNARMED_HASH: u32 = 0xA271_9263;
+// GTA VI's real unarmed hands item hash (`viper::weapons::HANDS`, `0x5595_784F`) for blunt melee
+// attribution in `APPLY_DAMAGE_TO_PED` (triggers real melee hit reactions & pain).
+const WEAPON_HANDS_HASH: u32 = 0x5595_784F;
 // Mods that switch controller prompts to PlayStation glyphs (checked via `Game::mods()`).
 const PS_PROMPTS_MODS: [&str; 2] = ["viper-dualsense-options", "viper-ps-button-prompts"];
 
-// Finisher sequence timing & tuning constants.
+// Finisher & throw sequence timing & tuning constants.
 const GUN_EXECUTE_WINDUP_MS: u64 = 140;
 const GUN_EXECUTE_MAX_FIRE_RETRIES: u8 = 3;
 const GUN_EXECUTE_VERIFY_DELAY_MS: u64 = 90;
@@ -152,9 +153,17 @@ const GUN_EXECUTE_RECOIL_MS: u64 = 150;
 const KNOCKOUT_WINDUP_MS: u64 = 85;
 const KNOCKOUT_IMPACT_MS: u64 = 120;
 const KNOCKOUT_FOLLOWTHROUGH_MS: u64 = 140;
+const KNOCKOUT_RAGDOLL_MS: i32 = 2_800;
 const KNOCKOUT_MIN_REMAINING_HP: i32 = 15;
 const KNOCKOUT_MAX_DAMAGE: i32 = 55;
 const KNOCKOUT_STUN_MS: u32 = 6_000;
+// Throw / shove launch separation, ragdoll duration, and post-detach velocity sustain window.
+const THROW_RELEASE_FORWARD_M: f32 = 0.92;
+const THROW_RELEASE_UP_M: f32 = 0.22;
+const THROW_RAGDOLL_MS: i32 = 1_450;
+const THROW_LAUNCH_SUSTAIN_MS: u64 = 80;
+const THROW_SHOVE_DMG_DELAY_MS: u64 = 32;
+const THROW_FOLLOWTHROUGH_MS: u64 = 180;
 const FINISHER_SAFETY_TIMEOUT_MS: u64 = 900;
 const HOLD_PROMPT_TOAST_PAUSE_MS: u64 = 2_400;
 const STYLE_REFRESH_INTERVAL_MS: u64 = 2_000;
@@ -1134,9 +1143,75 @@ fn compute_knockout_impulse(player_fwd: Vec3, player_right: Vec3) -> (Vec3, Vec3
     (vel, imp)
 }
 
-/// Active hostage finisher micro-sequence kind.
+/// Computes a safe world-space launch origin for a thrown hostage cleanly outside the player's
+/// collision capsule (`0.92 m` forward along the horizontal throw direction and `0.22 m` above
+/// ground) so re-enabling collision never snags on the player or ground friction.
+fn compute_throw_release_pos(player_pos: Vec3, throw_vel: Vec3, fallback_fwd: Vec3) -> Vec3 {
+    let dx = if throw_vel.x.is_finite() { throw_vel.x } else { 0.0 };
+    let dy = if throw_vel.y.is_finite() { throw_vel.y } else { 0.0 };
+    let hlen = f32_sqrt_approx(dx * dx + dy * dy);
+    let (nx, ny) = if hlen > 1e-3 {
+        (dx / hlen, dy / hlen)
+    } else {
+        let fx = if fallback_fwd.x.is_finite() { fallback_fwd.x } else { 0.0 };
+        let fy = if fallback_fwd.y.is_finite() { fallback_fwd.y } else { 1.0 };
+        let flen = f32_sqrt_approx(fx * fx + fy * fy);
+        if flen > 1e-3 { (fx / flen, fy / flen) } else { (0.0, 1.0) }
+    };
+    Vec3::new(
+        player_pos.x + nx * THROW_RELEASE_FORWARD_M,
+        player_pos.y + ny * THROW_RELEASE_FORWARD_M,
+        player_pos.z + THROW_RELEASE_UP_M,
+    )
+}
+
+/// Computes the upper-body impulse vector for a hostage throw so the ped pitches forward cleanly
+/// into a NaturalMotion ragdoll tumble.
+fn compute_throw_impulse(throw_vel: Vec3, power: ThrowPower) -> Vec3 {
+    let (_, _, impulse_mag) = power.params();
+    let dx = if throw_vel.x.is_finite() { throw_vel.x } else { 0.0 };
+    let dy = if throw_vel.y.is_finite() { throw_vel.y } else { 1.0 };
+    let hlen = f32_sqrt_approx(dx * dx + dy * dy);
+    let (nx, ny) = if hlen > 1e-3 { (dx / hlen, dy / hlen) } else { (0.0, 1.0) };
+    Vec3::new(nx * impulse_mag, ny * impulse_mag, impulse_mag * 0.32)
+}
+
+/// Post-detach velocity sustain check for the first ~80 ms of a hostage throw.
+///
+/// When `DETACH_ENTITY` and `CTask439NMWrapper` initialize the ped's ragdoll body on ticks 1..4,
+/// RAGE can damp or zero the initial tick-0 velocity. If the hostage's velocity projection along
+/// the horizontal throw direction dropped below `78%` of `target_vel` (or vertical lift dropped
+/// below `45%`), returns the corrected launch velocity to re-apply; otherwise returns `None`.
+fn compute_throw_sustain_velocity(cur_vel: Vec3, target_vel: Vec3) -> Option<Vec3> {
+    if !target_vel.x.is_finite() || !target_vel.y.is_finite() || !target_vel.z.is_finite() {
+        return None;
+    }
+    let target_h = f32_sqrt_approx(target_vel.x * target_vel.x + target_vel.y * target_vel.y);
+    if target_h <= 1e-3 {
+        return None;
+    }
+    let nx = target_vel.x / target_h;
+    let ny = target_vel.y / target_h;
+    let cx = if cur_vel.x.is_finite() { cur_vel.x } else { 0.0 };
+    let cy = if cur_vel.y.is_finite() { cur_vel.y } else { 0.0 };
+    let cz = if cur_vel.z.is_finite() { cur_vel.z } else { 0.0 };
+    let cur_proj = cx * nx + cy * ny;
+    if cur_proj < target_h * 0.78 || cz < target_vel.z * 0.45 {
+        Some(Vec3::new(
+            target_vel.x,
+            target_vel.y,
+            cz.max(target_vel.z * 0.75),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Active hostage finisher / launch micro-sequence kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FinisherKind {
+    /// Multi-tick ragdoll shove / throw launch (`Normal` / `Strong` / `Light` presets).
+    Throw { power: ThrowPower },
     /// Non-lethal pistol-whip (`armed_strike = true`) or elbow strike (`armed_strike = false`).
     Knockout { armed_strike: bool },
     /// Lethal point-blank headshot fired with the player's equipped firearm (`weapon_hash`).
@@ -1217,6 +1292,10 @@ impl HostageStateMachine {
         match self.phase {
             HostagePhase::Holding { .. } => "Holding Hostage",
             HostagePhase::Finishing {
+                kind: FinisherKind::Throw { .. },
+                ..
+            } => "Throwing Hostage...",
+            HostagePhase::Finishing {
                 kind: FinisherKind::Knockout { .. },
                 ..
             } => "Knocking Out...",
@@ -1270,7 +1349,32 @@ impl HostageStateMachine {
         true
     }
 
-    /// Transitions `Holding -> Thrown`. Returns the previously held `(addr, slot)` if active.
+    /// Transitions `Holding -> Finishing(Throw)` for multi-tick ragdoll launch + velocity sustain.
+    fn start_throw(&mut self, power: ThrowPower, now_ms: u64) -> Option<(usize, u32)> {
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            } => {
+                self.phase = HostagePhase::Finishing {
+                    hostage_addr,
+                    hostage_slot,
+                    kind: FinisherKind::Throw { power },
+                    started_ms: now_ms,
+                    impact_done: false,
+                    impact_ms: 0,
+                    verified_lethal: false,
+                    fire_retries: 0,
+                };
+                Some((hostage_addr, hostage_slot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Transitions `Holding -> Thrown` immediately (helper for simple transitions/tests).
+    #[cfg(test)]
     fn throw(&mut self, now_ms: u64) -> Option<(usize, u32)> {
         match self.phase {
             HostagePhase::Holding {
@@ -1339,7 +1443,7 @@ impl HostageStateMachine {
         }
     }
 
-    /// Completes an active `Finishing` sequence into `KnockedOut` or `Executed`.
+    /// Completes an active `Finishing` sequence into `Thrown`, `KnockedOut`, or `Executed`.
     fn complete_finisher(&mut self, now_ms: u64) -> Option<(usize, u32, FinisherKind)> {
         match self.phase {
             HostagePhase::Finishing {
@@ -1349,6 +1453,7 @@ impl HostageStateMachine {
                 ..
             } => {
                 self.phase = match kind {
+                    FinisherKind::Throw { .. } => HostagePhase::Thrown { ended_ms: now_ms },
                     FinisherKind::Knockout { .. } => HostagePhase::KnockedOut { ended_ms: now_ms },
                     FinisherKind::GunExecute { .. } => HostagePhase::Executed { ended_ms: now_ms },
                 };
@@ -1911,6 +2016,237 @@ fn apply_attributed_damage(target: &Ped<'_>, amount: i32, source: &Ped<'_>, weap
     unsafe { raw::call(&viper_rt::layout::game::APPLY_DAMAGE_TO_PED, &a, 0) };
 }
 
+/// Verified GTA VI 1.0.2.1 direct NaturalMotion ragdoll activation (`CTask439NMWrapper` into
+/// primary task tree slot 0, which spawns `TASK_RAGDOLL (319)` immediately so RAGE locomotion
+/// does NOT cancel throw or knockout velocity!). Every function prologue is checked once before
+/// calling so any mismatched binary safely returns `false`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod nm_ragdoll {
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use viper::Ped;
+    use viper_rt::engine;
+    use viper_rt::layout::game::{self as gl, task_tree as tt};
+    use viper_rt::link::game_addr;
+    use viper_rt::math::Vec3;
+
+    const TASK439_CTOR_RVA: u32 = 0x0193_4B20;
+    const TASK439_CTOR_SIG: [u8; 12] = [
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xC7,
+    ];
+    const PED_START_RAGDOLL_TIMER_RVA: u32 = 0x058F_FF20;
+    const PED_START_RAGDOLL_TIMER_SIG: [u8; 12] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0xCB, 0x44, 0x89,
+    ];
+    const PED_PREPARE_RAGDOLL_RVA: u32 = 0x0462_0600;
+    const PED_PREPARE_RAGDOLL_SIG: [u8; 12] = [
+        0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0,
+    ];
+    const PHYS_SET_ANGVEL_RVA: u32 = 0x016F_F9F0;
+    const PHYS_SET_ANGVEL_SIG: [u8; 16] = [
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x89,
+        0xD7,
+    ];
+
+    static RAGDOLL_OK: AtomicU8 = AtomicU8::new(0); // 0 = unchecked, 1 = ok, 2 = mismatch
+    static ANGVEL_OK: AtomicU8 = AtomicU8::new(0);
+
+    fn sites_ok() -> bool {
+        match RAGDOLL_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = super::verify_site(TASK439_CTOR_RVA, &TASK439_CTOR_SIG).is_some()
+            && super::verify_site(PED_START_RAGDOLL_TIMER_RVA, &PED_START_RAGDOLL_TIMER_SIG)
+                .is_some()
+            && super::verify_site(PED_PREPARE_RAGDOLL_RVA, &PED_PREPARE_RAGDOLL_SIG).is_some()
+            && super::verify_site(gl::PED_INTELLIGENCE.rva, gl::PED_INTELLIGENCE.bytes).is_some()
+            && super::verify_site(gl::TASK_POOL_HOOK.rva, gl::TASK_POOL_HOOK.bytes).is_some()
+            && super::verify_site(gl::TASK_TREE_SET_TASK.rva, gl::TASK_TREE_SET_TASK.bytes)
+                .is_some()
+            && super::verify_site(
+                gl::PED_TASK_TREE_SET_TASK.rva,
+                gl::PED_TASK_TREE_SET_TASK.bytes,
+            )
+            .is_some();
+        RAGDOLL_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!("hostage-shield: nm_ragdoll task439 sites_ok={ok}");
+        ok
+    }
+
+    fn angvel_ok() -> bool {
+        match ANGVEL_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = super::verify_site(PHYS_SET_ANGVEL_RVA, &PHYS_SET_ANGVEL_SIG).is_some()
+            && super::verify_site(gl::PHYSICS_COMPONENT.rva, gl::PHYSICS_COMPONENT.bytes).is_some();
+        ANGVEL_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        ok
+    }
+
+    fn plausible(p: usize) -> bool {
+        p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
+    }
+
+    /// Installs `CTask439NMWrapper` into `ped`'s primary task tree slot 0 after arming its NM
+    /// ragdoll timer for `duration_ms`, immediately entering true NaturalMotion ragdoll!
+    pub fn trigger_ragdoll(ped: &Ped<'_>, duration_ms: i32) -> bool {
+        let ptr = ped.entity().address();
+        if !plausible(ptr) || !sites_ok() {
+            return false;
+        }
+        // SAFETY: all 7 prologues verified once via `sites_ok()`; `ptr` is a live `CPed` on the
+        // game thread; task-pool pop and primary-tree slot 0 install match GTA VI 1.0.2.1's own
+        // `Ped_TriggerRagdoll439` / `Task_EnterRagdoll439Subtask`.
+        unsafe {
+            let ecs_id = engine::entity_id(ptr);
+            let intel_of: extern "C" fn(u32) -> usize =
+                core::mem::transmute(game_addr(gl::PED_INTELLIGENCE.rva));
+            let intel = intel_of(ecs_id);
+            if !plausible(intel) {
+                return false;
+            }
+            let Some(tree) = super::rd_usize_checked(intel + tt::INTEL_TREE) else {
+                return false;
+            };
+            if !plausible(tree) {
+                return false;
+            }
+            let Some(tvt) = super::rd_usize_checked(tree) else {
+                return false;
+            };
+            if !plausible(tvt) {
+                return false;
+            }
+            let Some(set_task) = super::rd_usize_checked(tvt + tt::VT_SET_TASK) else {
+                return false;
+            };
+            if set_task != game_addr(gl::TASK_TREE_SET_TASK.rva)
+                && set_task != game_addr(gl::PED_TASK_TREE_SET_TASK.rva)
+            {
+                return false;
+            }
+            let kick_obj = intel + tt::INTEL_KICK;
+            let Some(kvt) = super::rd_usize_checked(kick_obj) else {
+                return false;
+            };
+            if !plausible(kvt) {
+                return false;
+            }
+            let Some(kick_fn) = super::rd_usize_checked(kvt + tt::VT_KICK) else {
+                return false;
+            };
+            if !plausible(kick_fn) {
+                return false;
+            }
+            let Some(pool) = super::rd_usize_checked(game_addr(gl::TASK_POOL)) else {
+                return false;
+            };
+            if !plausible(pool) {
+                return false;
+            }
+            let Some(storage) = super::rd_usize_checked(pool + tt::POOL_STORAGE) else {
+                return false;
+            };
+            let Some(next) = super::rd_usize_checked(pool + tt::POOL_NEXT) else {
+                return false;
+            };
+            if !plausible(storage) || !plausible(next) {
+                return false;
+            }
+
+            let prep: extern "C" fn(u32) -> usize =
+                core::mem::transmute(game_addr(PED_PREPARE_RAGDOLL_RVA));
+            let start_timer: extern "C" fn(u32, i32, i32, u8) -> usize =
+                core::mem::transmute(game_addr(PED_START_RAGDOLL_TIMER_RVA));
+            prep(ecs_id);
+            start_timer(ecs_id, duration_ms.clamp(400, 6_000), -1, 0);
+
+            let head = &*((pool + tt::POOL_FREE_HEAD) as *const AtomicU64);
+            let idx = loop {
+                let h = head.load(Ordering::Acquire);
+                let i = h as u32;
+                if i == tt::POOL_FULL {
+                    return false;
+                }
+                let n = engine::rd::<u32>(next + 4 * i as usize) & 0x1FFFF;
+                if head
+                    .compare_exchange(
+                        h,
+                        (h & 0xFFFF_FFFF_0000_0000) | n as u64,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break i;
+                }
+            };
+            (*((pool + tt::POOL_COUNT) as *const AtomicU32)).fetch_add(1, Ordering::AcqRel);
+            let used = engine::rd::<u32>(pool + tt::POOL_USED_BITS);
+            (*((next + 4 * idx as usize) as *const AtomicU32)).fetch_or(used, Ordering::AcqRel);
+            let stride = engine::rd::<u32>(pool + tt::POOL_STRIDE) as usize;
+            let mem = storage + idx as usize * stride;
+            if engine::rd::<u64>(pool + tt::POOL_HOOK_FLAG) != 0 {
+                let hook: extern "C" fn(usize, usize) =
+                    core::mem::transmute(game_addr(gl::TASK_POOL_HOOK.rva));
+                hook(pool, mem);
+            }
+
+            let ctor: extern "C" fn(usize, i32, i32) -> usize =
+                core::mem::transmute(game_addr(TASK439_CTOR_RVA));
+            ctor(mem, 3, 0);
+
+            let set: extern "C" fn(usize, usize, u32) = core::mem::transmute(set_task);
+            set(tree, mem, 0);
+
+            let kick: extern "C" fn(usize) = core::mem::transmute(kick_fn);
+            kick(kick_obj);
+            true
+        }
+    }
+
+    /// Sets world-space angular velocity (rad/s) on a ped's physics body for a crisp tumble spin.
+    pub fn set_angular_velocity(ped: &Ped<'_>, w: Vec3) -> bool {
+        let ptr = ped.entity().address();
+        if !plausible(ptr) || !angvel_ok() {
+            return false;
+        }
+        // SAFETY: `PHYS_SET_ANGVEL_RVA` and `PHYSICS_COMPONENT` prologues verified once.
+        unsafe {
+            let comp: extern "C" fn(u32) -> usize =
+                core::mem::transmute(game_addr(gl::PHYSICS_COMPONENT.rva));
+            let phys = comp(engine::entity_id(ptr));
+            if !plausible(phys) {
+                return false;
+            }
+            #[repr(C, align(16))]
+            struct F4([f32; 4]);
+            let v = F4([w.x, w.y, w.z, 0.0]);
+            let set: extern "C" fn(usize, *const F4) =
+                core::mem::transmute(game_addr(PHYS_SET_ANGVEL_RVA));
+            set(phys, &v);
+            true
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod nm_ragdoll {
+    use viper::Ped;
+    use viper_rt::math::Vec3;
+
+    pub fn trigger_ragdoll(_ped: &Ped<'_>, _duration_ms: i32) -> bool {
+        false
+    }
+
+    pub fn set_angular_velocity(_ped: &Ped<'_>, _w: Vec3) -> bool {
+        false
+    }
+}
+
 fn is_ped_human(g: &Game<'_>, ped: &Ped<'_>) -> bool {
     let Ok(h) = ped.handle() else { return false };
     let mut a = Args::new();
@@ -2062,10 +2398,19 @@ impl Default for KeyNames {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingThrow {
+    throw_vel: Vec3,
+    throw_impulse: Vec3,
+    shove_dmg_applied: bool,
+    collision_restored: bool,
+}
+
 struct ModState {
     keys: KeyNames,
     config: HostageConfig,
     sm: HostageStateMachine,
+    pending_throw: Option<PendingThrow>,
     resistance: EscapeResistance,
     pad_poll: ControllerPollState,
     active_device: ActiveInputDevice,
@@ -2093,6 +2438,7 @@ impl ModState {
             keys: KeyNames::default(),
             config: HostageConfig::default(),
             sm: HostageStateMachine::default(),
+            pending_throw: None,
             resistance: EscapeResistance::default(),
             pad_poll: ControllerPollState::default(),
             active_device: ActiveInputDevice::Keyboard,
@@ -2529,9 +2875,11 @@ fn restore_overrides_ex(
     st: &mut ModState,
     hostage: Option<&Ped<'_>>,
     clear_right_ik: bool,
+    restore_collision: bool,
 ) {
     if clear_right_ik {
         arm_ik::clear();
+        st.pending_throw = None;
     } else {
         arm_ik::clear_left();
     }
@@ -2542,7 +2890,9 @@ fn restore_overrides_ex(
             if let Ok(hh) = h.handle() {
                 st.natives.set_blocking_of_non_temporary_events(hh, false);
                 st.natives.detach(hh);
-                st.natives.set_collision(hh, true);
+                if restore_collision {
+                    st.natives.set_collision(hh, true);
+                }
             }
             let _ = h.set_can_ragdoll(saved.hostage_can_ragdoll);
             if let Some(grp) = release_group(g, saved.hostage_was_hostile) {
@@ -2560,7 +2910,7 @@ fn restore_overrides_ex(
 }
 
 fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
-    restore_overrides_ex(g, st, hostage, true);
+    restore_overrides_ex(g, st, hostage, true, true);
 }
 
 fn sync_shield_multiplier(me: &Ped<'_>, st: &mut ModState) {
@@ -2781,66 +3131,39 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
 
 fn action_throw_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let now = g.now_ms();
-    let (held, power) = {
-        let mut st = state.borrow_mut();
-        (st.sm.throw(now), st.config.throw_power)
+    let Ok(me) = g.player() else {
+        return Ok(());
     };
-    let Some((addr, slot)) = held else {
-        let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+    let (started, power) = {
+        let mut st = state.borrow_mut();
+        let p = st.config.throw_power;
+        (st.sm.start_throw(p, now), p)
+    };
+    let Some((addr, slot)) = started else {
+        if !state.borrow().sm.is_finishing() {
+            let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+        }
         return Ok(());
     };
 
-    let hostage = find_live_ped(g, addr, slot);
     {
         let mut st = state.borrow_mut();
-        restore_overrides(g, &mut st, hostage.as_ref());
+        clear_hold_prompt(g, &mut st);
+        st.pending_throw = None;
     }
-
-    if let Some(h) = hostage {
-        let me = g.player()?;
-        let cam = g.gameplay_camera();
-        let look_dir = camera::direction(cam.rotation);
-        let player_vel = me.velocity().unwrap_or(Vec3::ZERO);
-        let throw_vel = compute_throw_velocity(look_dir, player_vel, power);
-        let (_, _, impulse_mag) = power.params();
-
-        // Ensure ragdoll is allowed and nudge slightly forward so physics doesn't snag on player capsule.
-        let _ = h.set_can_ragdoll(true);
-        let _ = h.clear_tasks();
-        if let Ok(h_pos) = h.position() {
-            let nudge_dir = Vec3::new(throw_vel.x, throw_vel.y, 0.0);
-            let nlen = f32_sqrt_approx(nudge_dir.x * nudge_dir.x + nudge_dir.y * nudge_dir.y);
-            if nlen > 0.01 {
-                let nudged = Vec3::new(
-                    h_pos.x + (nudge_dir.x / nlen) * 0.28,
-                    h_pos.y + (nudge_dir.y / nlen) * 0.28,
-                    h_pos.z + 0.06,
-                );
-                let _ = h.entity().set_position(nudged);
-            }
-        }
-
-        let _ = h.entity().activate_physics();
-        let _ = h.entity().set_velocity(throw_vel);
-        let impulse = Vec3::new(
-            (throw_vel.x / 11.5) * impulse_mag,
-            (throw_vel.y / 11.5) * impulse_mag,
-            impulse_mag * 0.28,
-        );
-        let _ = h
-            .entity()
-            .apply_force(Force::Impulse, impulse, Vec3::new(0.0, 0.0, 0.35), false);
-
-        // Minor non-lethal stumble shove so the game's hit-reaction triggers if they have plenty of HP.
-        if h.health().unwrap_or(0) > 25 {
-            let _ = h.damage(5);
-        }
-        let _ = h.flee_from(&me.entity());
-    }
-
-    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
-    let _ = g.notify(&format!("Hostage thrown ({})!", power.label()));
-    viper::log!("hostage-shield v{MOD_VERSION}: threw hostage ({})", power.label());
+    let head = find_live_ped(g, addr, slot).and_then(|h| bone_world_pos(&h, skel_bones::SKEL_HEAD));
+    arm_ik::clear_left();
+    arm_ik::update_right_arm_finisher(
+        &me,
+        head,
+        arm_ik::RightArmPose::ThrowShove,
+        1.0,
+        HOSTAGE_HOLD_OFFSET,
+    );
+    viper::log!("hostage-shield v{MOD_VERSION}: started throw ({})", power.label());
+    ensure_tick_loop(g, state);
+    // Execute tick-0 detach + NM ragdoll launch immediately so Throw responds with zero frame lag!
+    tick_finisher(g, state, now);
     Ok(())
 }
 
@@ -2968,6 +3291,11 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
     // Hard safety watchdog: never stay trapped in `Finishing` under any circumstance.
     if elapsed_ms >= FINISHER_SAFETY_TIMEOUT_MS {
         let hostage = find_ped_any_state(g, hostage_addr, hostage_slot);
+        if let Some(h) = hostage.as_ref() {
+            if let Ok(hh) = h.handle() {
+                state.borrow_mut().natives.set_collision(hh, true);
+            }
+        }
         let mut st = state.borrow_mut();
         restore_overrides(g, &mut st, hostage.as_ref());
         let _ = st.sm.complete_finisher(now);
@@ -2976,6 +3304,163 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
     }
 
     match kind {
+        FinisherKind::Throw { power } => {
+            if !impact_done {
+                let Some(h) = find_live_ped(g, hostage_addr, hostage_slot) else {
+                    let mut st = state.borrow_mut();
+                    restore_overrides(g, &mut st, None);
+                    let _ = st.sm.complete_finisher(now);
+                    return;
+                };
+                let [right, fwd, _] = me.basis().unwrap_or([
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ]);
+                let cam = g.gameplay_camera();
+                let raw_look = camera::direction(cam.rotation);
+                let look_h = f32_sqrt_approx(raw_look.x * raw_look.x + raw_look.y * raw_look.y);
+                let look_dir = if look_h > 0.15 { raw_look } else { fwd };
+                let player_vel = me.velocity().unwrap_or(Vec3::ZERO);
+                let throw_vel = compute_throw_velocity(look_dir, player_vel, power);
+                let throw_impulse = compute_throw_impulse(throw_vel, power);
+
+                // 1. Detach hostage while keeping collision OFF for 1 frame so moving them cleanly
+                //    out of the player's capsule never snags or bounces backward.
+                {
+                    let mut st = state.borrow_mut();
+                    restore_overrides_ex(g, &mut st, Some(&h), false, false);
+                }
+
+                // 2. Place cleanly clear in front of the player and slightly off the ground,
+                //    clear STAND_STILL, allow ragdoll, and IMMEDIATELY trigger GTA VI's real
+                //    NaturalMotion ragdoll (`CTask439NMWrapper` -> `TASK_RAGDOLL 319`) so RAGE
+                //    locomotion CANNOT overwrite our throw velocity! (Never call `flee_from`
+                //    during flight!)
+                let _ = h.clear_tasks();
+                let _ = h.set_can_ragdoll(true);
+                if let Ok(my_pos) = me.position() {
+                    let release_pos = compute_throw_release_pos(my_pos, throw_vel, fwd);
+                    let _ = h.entity().set_position(release_pos);
+                }
+                let ragdoll_started = nm_ragdoll::trigger_ragdoll(&h, THROW_RAGDOLL_MS);
+
+                // 3. Wake physics and launch forward + upward with slight forward tumble spin!
+                let _ = h.entity().activate_physics();
+                let _ = h.entity().set_velocity(throw_vel);
+                let _ = h.entity().apply_force(
+                    Force::Impulse,
+                    throw_impulse,
+                    Vec3::new(0.0, 0.0, 0.40),
+                    false,
+                );
+                let _ = nm_ragdoll::set_angular_velocity(
+                    &h,
+                    Vec3::new(right.x * 3.5, right.y * 3.5, 0.0),
+                );
+
+                let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
+                let _ = g.notify(&format!("Hostage thrown ({})!", power.label()));
+                viper::log!(
+                    "hostage-shield v{MOD_VERSION}: launched hostage throw ({}, ragdoll={ragdoll_started}, vel=[{:.1},{:.1},{:.1}])",
+                    power.label(),
+                    throw_vel.x,
+                    throw_vel.y,
+                    throw_vel.z
+                );
+
+                {
+                    let mut st = state.borrow_mut();
+                    st.pending_throw = Some(PendingThrow {
+                        throw_vel,
+                        throw_impulse,
+                        shove_dmg_applied: false,
+                        collision_restored: false,
+                    });
+                    if let HostagePhase::Finishing {
+                        impact_done: ref mut done,
+                        impact_ms: ref mut ims,
+                        ..
+                    } = st.sm.phase
+                    {
+                        *done = true;
+                        *ims = now;
+                    }
+                }
+            } else {
+                let since_launch = now.saturating_sub(impact_ms);
+                let hostage = find_ped_any_state(g, hostage_addr, hostage_slot);
+
+                // Re-enable full world collision on tick 1 now that the hostage is cleanly ahead
+                // of the player's capsule, and sustain launch velocity across ticks 1..4 (~80 ms)
+                // so post-detach / NM-ragdoll initialization never swallows the throw impulse!
+                if let Some(h) = hostage.as_ref() {
+                    let (need_coll, need_dmg, target_vel, target_imp) = {
+                        let st = state.borrow();
+                        match st.pending_throw {
+                            Some(pt) => (
+                                !pt.collision_restored,
+                                !pt.shove_dmg_applied && since_launch >= THROW_SHOVE_DMG_DELAY_MS,
+                                pt.throw_vel,
+                                pt.throw_impulse,
+                            ),
+                            None => (false, false, Vec3::ZERO, Vec3::ZERO),
+                        }
+                    };
+                    if need_coll {
+                        if let Ok(hh) = h.handle() {
+                            state.borrow_mut().natives.set_collision(hh, true);
+                        }
+                        if let Some(pt) = state.borrow_mut().pending_throw.as_mut() {
+                            pt.collision_restored = true;
+                        }
+                    }
+                    if since_launch <= THROW_LAUNCH_SUSTAIN_MS {
+                        let cur_vel = h.velocity().unwrap_or(Vec3::ZERO);
+                        if let Some(boost_vel) = compute_throw_sustain_velocity(cur_vel, target_vel)
+                        {
+                            let _ = h.entity().activate_physics();
+                            let _ = h.entity().set_velocity(boost_vel);
+                            let _ = h.entity().apply_force(
+                                Force::Impulse,
+                                target_imp * 0.45,
+                                Vec3::new(0.0, 0.0, 0.40),
+                                false,
+                            );
+                        }
+                    }
+                    if need_dmg {
+                        if h.is_alive() && h.health().unwrap_or(0) > 25 {
+                            apply_attributed_damage(h, 5, &me, WEAPON_HANDS_HASH);
+                        }
+                        if let Some(pt) = state.borrow_mut().pending_throw.as_mut() {
+                            pt.shove_dmg_applied = true;
+                        }
+                    }
+                }
+
+                if since_launch >= THROW_FOLLOWTHROUGH_MS {
+                    if let Some(h) = hostage.as_ref() {
+                        if let Ok(hh) = h.handle() {
+                            state.borrow_mut().natives.set_collision(hh, true);
+                        }
+                    }
+                    arm_ik::clear();
+                    let mut st = state.borrow_mut();
+                    st.pending_throw = None;
+                    let _ = st.sm.complete_finisher(now);
+                } else {
+                    let fade = 1.0 - (since_launch as f32 / THROW_FOLLOWTHROUGH_MS as f32).clamp(0.0, 1.0);
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        None,
+                        arm_ik::RightArmPose::ThrowShove,
+                        fade,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                }
+            }
+        }
         FinisherKind::Knockout { armed_strike } => {
             let hostage = find_live_ped(g, hostage_addr, hostage_slot);
             if !impact_done {
@@ -3020,7 +3505,7 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                 // non-lethal blunt melee damage + crisp upper-body knockout crumple!
                 {
                     let mut st = state.borrow_mut();
-                    restore_overrides_ex(g, &mut st, Some(&h), false);
+                    restore_overrides_ex(g, &mut st, Some(&h), false, true);
                 }
                 arm_ik::update_right_arm_finisher(
                     &me,
@@ -3040,21 +3525,24 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
 
                 // Nudge slightly out of the player's capsule so the ragdoll crumple doesn't snag.
                 if let (Ok(my_pos), Ok(h_pos)) = (me.position(), h.position()) {
-                    if my_pos.distance(h_pos) < 0.42 {
+                    if my_pos.distance(h_pos) < 0.48 {
                         let sep = Vec3::new(
-                            h_pos.x + fwd.x * 0.20 - right.x * 0.14,
-                            h_pos.y + fwd.y * 0.20 - right.y * 0.14,
-                            h_pos.z + 0.04,
+                            h_pos.x + fwd.x * 0.24 - right.x * 0.16,
+                            h_pos.y + fwd.y * 0.24 - right.y * 0.16,
+                            h_pos.z + 0.06,
                         );
                         let _ = h.entity().set_position(sep);
                     }
                 }
 
+                // Trigger real NaturalMotion ragdoll collapse so the hostage drops limp at your feet!
+                let ragdoll_started = nm_ragdoll::trigger_ragdoll(&h, KNOCKOUT_RAGDOLL_MS);
+
                 // Strictly non-lethal blunt melee strike: triggers real melee reaction + stun
                 // while guaranteeing remaining HP >= KNOCKOUT_MIN_REMAINING_HP (never kills!).
                 let pre_hp = h.health().unwrap_or(100);
                 if let Some(dmg) = compute_knockout_damage(pre_hp) {
-                    apply_attributed_damage(&h, dmg, &me, WEAPON_UNARMED_HASH);
+                    apply_attributed_damage(&h, dmg, &me, WEAPON_HANDS_HASH);
                 }
                 if h.is_alive() {
                     if let Ok(post_hp) = h.health() {
@@ -3073,7 +3561,7 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                     Vec3::new(0.0, 0.0, 0.55),
                     false,
                 );
-                // Keep them dazed/stunned where they drop instead of sprinting away immediately.
+                // Keep them dazed/stunned where they drop once ragdoll settles instead of sprinting away.
                 let _ = h.stand_still(Some(KNOCKOUT_STUN_MS));
 
                 let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
@@ -3084,7 +3572,7 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                 };
                 let _ = g.notify(msg);
                 viper::log!(
-                    "hostage-shield v{MOD_VERSION}: knocked out hostage (armed_strike={armed_strike} pre_hp={pre_hp} post_hp={:?} ds={:?})",
+                    "hostage-shield v{MOD_VERSION}: knocked out hostage (armed_strike={armed_strike} ragdoll={ragdoll_started} pre_hp={pre_hp} post_hp={:?} ds={:?})",
                     h.health().ok(),
                     h.death_state().ok()
                 );
@@ -3159,7 +3647,7 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                 if fire_retries == 0 {
                     {
                         let mut st = state.borrow_mut();
-                        restore_overrides_ex(g, &mut st, Some(&h), false);
+                        restore_overrides_ex(g, &mut st, Some(&h), false, true);
                     }
                     let _ = h.set_can_ragdoll(true);
                     let _ = h.clear_tasks();
@@ -3436,10 +3924,16 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
         suppress_lb_chord_controls(g, true, true);
     }
 
-    // In D-Pad preset while holding a hostage, suppress phone open so D-Pad Up triggers Knockout.
+    // In D-Pad preset while holding a hostage, suppress conflicting D-Pad gameplay actions so
+    // D-Pad Left (Throw), D-Pad Up (Knockout), and D-Pad Down (Execute) fire cleanly.
     if !menu_blocking && preset == ControllerPreset::Dpad && is_holding {
         controls::disable(g, controls::PHONE);
         controls::disable(g, CTRL_FRONTEND_UP);
+        controls::disable(g, CTRL_DETONATE);
+        controls::disable(g, CTRL_FRONTEND_LEFT);
+        controls::disable(g, CTRL_CHARACTER_WHEEL);
+        controls::disable(g, CTRL_HUD_SPECIAL);
+        controls::disable(g, CTRL_FRONTEND_DOWN);
     }
 
     let action = {
@@ -5752,5 +6246,84 @@ mod tests {
         assert_eq!(l_arm_after.rot, l_arm_before.rot);
         assert_eq!(l_arm_after.trans, l_arm_before.trans);
         assert_eq!(l_arm_before.rot, quat_identity());
+    }
+
+    #[test]
+    fn throw_finisher_state_machine_and_multi_grab_reset() {
+        let mut sm = HostageStateMachine::default();
+
+        assert!(sm.grab(0x7001, 5, 1_000));
+        assert!(sm.is_holding());
+
+        // Holding -> Finishing(Throw)
+        assert_eq!(sm.start_throw(ThrowPower::Strong, 1_400), Some((0x7001, 5)));
+        assert!(sm.is_finishing());
+        assert!(!sm.is_holding());
+        assert_eq!(sm.status_label(), "Throwing Hostage...");
+        // Cannot double-trigger Throw, Knockout, or Gun Execute while launch sequence is active.
+        assert_eq!(sm.start_throw(ThrowPower::Normal, 1_420), None);
+        assert_eq!(sm.start_knockout(false, 1_420), None);
+        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), 1_420), None);
+
+        // Finishing(Throw) -> Thrown -> Idle after POST_ACTION_COOLDOWN_MS (150ms).
+        assert_eq!(
+            sm.complete_finisher(1_580),
+            Some((0x7001, 5, FinisherKind::Throw { power: ThrowPower::Strong }))
+        );
+        assert_eq!(sm.phase(), HostagePhase::Thrown { ended_ms: 1_580 });
+        assert!(!sm.can_grab(1_700)); // still inside 150ms cooldown
+        assert!(sm.can_grab(1_740)); // clean reset!
+
+        // Immediate re-grab of same or next ped works cleanly!
+        assert!(sm.grab(0x7001, 5, 1_740));
+        assert!(sm.is_holding());
+    }
+
+    #[test]
+    fn throw_release_clearance_sustain_velocity_and_impulse_scaling() {
+        let player_pos = Vec3::new(10.0, 20.0, 5.0);
+        let fwd = Vec3::new(0.0, 1.0, 0.0);
+        let normal_vel = compute_throw_velocity(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, ThrowPower::Normal);
+
+        // Release point sits cleanly outside combined ped capsules (0.92m ahead, +0.22m off ground).
+        let rel = compute_throw_release_pos(player_pos, normal_vel, fwd);
+        assert!(approx(rel.x, 10.0 + THROW_RELEASE_FORWARD_M, 1e-3));
+        assert!(approx(rel.y, 20.0, 1e-3));
+        assert!(approx(rel.z, 5.0 + THROW_RELEASE_UP_M, 1e-3));
+
+        // Zero/degenerate throw_vel falls back to player forward cleanly.
+        let rel_fb = compute_throw_release_pos(player_pos, Vec3::ZERO, fwd);
+        assert!(approx(rel_fb.x, 10.0, 1e-3));
+        assert!(approx(rel_fb.y, 20.0 + THROW_RELEASE_FORWARD_M, 1e-3));
+
+        // Post-detach sustain catches zeroed/damped velocity on ticks 1..4 and boosts back up!
+        let boosted_zero = compute_throw_sustain_velocity(Vec3::ZERO, normal_vel)
+            .expect("zeroed post-detach velocity must be re-boosted");
+        assert!(approx(boosted_zero.x, normal_vel.x, 1e-3));
+        assert!(boosted_zero.z >= normal_vel.z * 0.70);
+
+        let damped = Vec3::new(3.0, 0.0, 0.2);
+        assert!(compute_throw_sustain_velocity(damped, normal_vel).is_some());
+
+        // Already flying at >= 78% horizontal & >= 45% vertical -> no redundant overwrite.
+        let flying = Vec3::new(normal_vel.x * 0.90, 0.0, normal_vel.z * 0.80);
+        assert_eq!(compute_throw_sustain_velocity(flying, normal_vel), None);
+
+        // Impulse scales cleanly across Light < Normal < Strong along throw direction.
+        let imp_l = compute_throw_impulse(normal_vel, ThrowPower::Light);
+        let imp_n = compute_throw_impulse(normal_vel, ThrowPower::Normal);
+        let imp_s = compute_throw_impulse(normal_vel, ThrowPower::Strong);
+        assert!(imp_l.x > 0.0 && imp_n.x > imp_l.x && imp_s.x > imp_n.x);
+        assert!(imp_n.z > imp_l.z && imp_s.z > imp_n.z);
+
+        // RightArmPose::ThrowShove extends forward cleanly at chest height.
+        let (shove_h, shove_p) = arm_ik::compute_right_arm_finisher_targets(
+            player_pos,
+            math::basis(0.0),
+            None,
+            arm_ik::RightArmPose::ThrowShove,
+            HOSTAGE_HOLD_OFFSET,
+        );
+        assert!(shove_h[1] > 0.45 && shove_p[0] > 0.30);
     }
 }

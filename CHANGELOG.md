@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.17
+
+- **Fixed: throwing / shoving a hostage (`3` / `L1+Circle` / `LB+B` / `D-Pad Left`) now genuinely launches and tumbles them through the air!**
+  - **Root cause**: Previously, `action_throw_hostage` only called `set_can_ragdoll(true)` (which allows ragdoll without entering it), re-enabled collision while overlapping the player's capsule on the same frame as `DETACH_ENTITY`, applied a single-frame velocity/impulse to a grounded standing ped, and then immediately called `Ped::flee_from` on that exact same frame — causing GTA VI's locomotion controller to instantly cancel the throw velocity so the hostage just walked/jogged away instead of flying forward.
+  - **True NaturalMotion Ragdoll Launch (`CTask439NMWrapper` → `TASK_RAGDOLL 319`)**: Throwing now runs a dedicated multi-tick launch sequence (`FinisherKind::Throw`) that detaches the hostage cleanly without capsule snagging, places them `0.92 m` clear in front and `0.22 m` off the ground, directly triggers GTA VI's prologue-verified NaturalMotion ragdoll (`CTask439NMWrapper` + `Ped_StartRagdollTimer` for `1.45 s`), applies forward + upward throw velocity, upper-body tumble impulse, and forward pitch angular velocity, re-enables world collision on tick 1, sustains launch momentum across ticks 1..4 (`80 ms`) so post-detach / NM-body initialization never swallows the throw, and never interrupts mid-air flight with `flee_from`.
+  - **Bonus polish**: Non-lethal Knockout (`5` / `L1+Cross` / `LB+A` / `D-Pad Up`) now also triggers true GTA VI NaturalMotion ragdoll (`2.8 s`) with GTA VI's real `WEAPON_HANDS` (`0x5595_784F`) melee attribution, and `D-Pad Controls` preset now suppresses conflicting D-Pad Left/Down gameplay actions while holding a hostage.
+
 ## v0.1.16
 
 - **New: Two Distinct Hostage Finishers — Non-Lethal Knockout (Pistol-Whip / Elbow Strike) & Lethal Gun Execution (Real Headshot)!**
