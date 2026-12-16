@@ -22,10 +22,16 @@
 //! - **Throw / Shove Hostage (`throw_hostage`, default `3` | Controller: `L1/LB + Circle/B` or `D-Pad Left`)**:
 //!   - Releases the hostage and launches them forward along the camera/facing direction with
 //!     a crisp shove velocity impulse + physics force (`Normal` / `Strong` / `Light` presets).
-//! - **Execute / Shoot Hostage (`execute_hostage`, default `4` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
-//!   - Fires a point-blank shot into the held hostage via GTA VI's verified
-//!     `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` native (with lethal fallback) and
-//!     releases them cleanly.
+//! - **Knockout / Pistol-Whip Hostage (Non-Lethal) (`knockout_hostage`, default `5` | Controller: `L1/LB + Cross/A` or `D-Pad Up`)**:
+//!   - Winds up a crisp right-arm pistol-whip (when holding a gun) or elbow strike (when unarmed)
+//!     directly across the hostage's head, knocking them out cold at your feet with non-lethal blunt
+//!     melee damage and a stunned collapse while keeping them alive (`hp >= 15`).
+//! - **Execute with Gun (Lethal Headshot) (`execute_hostage`, default `4` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
+//!   - Available when holding a firearm: smoothly raises the gun barrel to the hostage's temple via
+//!     right-arm IK, fires a real live round through the player's equipped weapon (`Ped::fire_round_at`
+//!     + point-blank overshooting headshot bullet via `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`
+//!     with authentic gunfire audio, muzzle flash, blood impact, directional head-snap impulse, and
+//!     crime/wanted attribution), followed by delayed lethal verification and clean multi-grab reset.
 //! - **PS5 DualSense & Xbox Controller Support**:
 //!   - Reads both `viper::pad::read_game_pad` (XInput Xbox + native PS5 DualSense HID via
 //!     `viper_kbm`) and GTA VI native gameplay pad controls (Darner, LARP, DS4Windows, Steam
@@ -91,6 +97,7 @@ const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");
 const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
 const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
 const CTRL_FRONTEND_DOWN: Control = Control::named("INPUT_FRONTEND_DOWN");
+const CTRL_FRONTEND_UP: Control = Control::named("INPUT_FRONTEND_UP");
 const CTRL_MELEE_ATTACK_LIGHT: Control = Control::named("INPUT_MELEE_ATTACK_LIGHT");
 const CTRL_MELEE_BLOCK: Control = Control::named("INPUT_MELEE_BLOCK");
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
@@ -104,6 +111,7 @@ const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");
 const DEFAULT_KEY_GRAB: &str = "2";
 const DEFAULT_KEY_THROW: &str = "3";
 const DEFAULT_KEY_EXECUTE: &str = "4";
+const DEFAULT_KEY_KNOCKOUT: &str = "5";
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes (`player_story000_01` = Jason, `player_story000_00` = Lucia).
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -129,8 +137,27 @@ const MENU_SOUNDS: u32 = 0xC39B_8368;
 const SOUND_OK: u32 = 0x2290_93E8;
 const SOUND_NO: u32 = 0x9437_2832;
 
-// Fallback pistol weapon hash (`WEAPON_PISTOL`) if shooting point-blank without a detected firearm hash.
-const FALLBACK_PISTOL_HASH: u32 = 0x1B06_D571;
+// Verified GTA VI 1.0.2.1 `IS_PED_ARMED` flag for firearms (1 = melee, 2 = guns, 4 = thrown).
+const IS_PED_ARMED_GUNS: u32 = 2;
+// `joaat("WEAPON_UNARMED")`: blunt/melee attribution for non-lethal knockout strikes.
+const WEAPON_UNARMED_HASH: u32 = 0xA271_9263;
+// Mods that switch controller prompts to PlayStation glyphs (checked via `Game::mods()`).
+const PS_PROMPTS_MODS: [&str; 2] = ["viper-dualsense-options", "viper-ps-button-prompts"];
+
+// Finisher sequence timing & tuning constants.
+const GUN_EXECUTE_WINDUP_MS: u64 = 140;
+const GUN_EXECUTE_MAX_FIRE_RETRIES: u8 = 3;
+const GUN_EXECUTE_VERIFY_DELAY_MS: u64 = 90;
+const GUN_EXECUTE_RECOIL_MS: u64 = 150;
+const KNOCKOUT_WINDUP_MS: u64 = 85;
+const KNOCKOUT_IMPACT_MS: u64 = 120;
+const KNOCKOUT_FOLLOWTHROUGH_MS: u64 = 140;
+const KNOCKOUT_MIN_REMAINING_HP: i32 = 15;
+const KNOCKOUT_MAX_DAMAGE: i32 = 55;
+const KNOCKOUT_STUN_MS: u32 = 6_000;
+const FINISHER_SAFETY_TIMEOUT_MS: u64 = 900;
+const HOLD_PROMPT_TOAST_PAUSE_MS: u64 = 2_400;
+const STYLE_REFRESH_INTERVAL_MS: u64 = 2_000;
 
 // Relationship level: Hate (hostile enemies / cops actively attacking).
 const REL_HATE: u32 = 5;
@@ -242,14 +269,15 @@ const PAGE_MAIN: u32 = 0;
 const ROW_STATUS: usize = 0;
 const ROW_GRAB_RELEASE: usize = 1;
 const ROW_THROW: usize = 2;
-const ROW_EXECUTE: usize = 3;
-const ROW_DISARM_ON_GRAB: usize = 4;
-const ROW_ESCAPE_DIFFICULTY: usize = 5;
-const ROW_CONTROLLER_PRESET: usize = 6;
-const ROW_SHIELD_ABSORB: usize = 7;
-const ROW_PROTECT_PARTNER: usize = 8;
-const ROW_GRAB_RANGE: usize = 9;
-const ROW_THROW_POWER: usize = 10;
+const ROW_KNOCKOUT: usize = 3;
+const ROW_EXECUTE: usize = 4;
+const ROW_DISARM_ON_GRAB: usize = 5;
+const ROW_ESCAPE_DIFFICULTY: usize = 6;
+const ROW_CONTROLLER_PRESET: usize = 7;
+const ROW_SHIELD_ABSORB: usize = 8;
+const ROW_PROTECT_PARTNER: usize = 9;
+const ROW_GRAB_RANGE: usize = 10;
+const ROW_THROW_POWER: usize = 11;
 
 // ---------------------------------------------------------------------------
 // Pure testable domain types, math, state machine, damage transfer & TOML seeding
@@ -364,6 +392,14 @@ impl ControllerPreset {
         }
     }
 
+    fn knockout_hint(self) -> Option<&'static str> {
+        match self {
+            Self::LbFace => Some("L1/LB + X/A"),
+            Self::Dpad => Some("D-Pad Up"),
+            Self::Off => None,
+        }
+    }
+
     fn execute_hint(self) -> Option<&'static str> {
         match self {
             Self::LbFace => Some("L1/LB + Sq/X"),
@@ -373,15 +409,113 @@ impl ControllerPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActiveInputDevice {
+    #[default]
+    Keyboard,
+    Controller,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PadGlyphStyle {
+    #[default]
+    Xbox,
+    PlayStation,
+}
+
+/// Formats the live context button prompt line shown while holding a hostage, matched to the
+/// player's active input device, glyph style, controller preset, rebound keys, and whether a
+/// firearm is currently equipped (`Execute (Gun)` only appears when armed with a gun).
+fn format_hold_prompt(
+    device: ActiveInputDevice,
+    glyph_style: PadGlyphStyle,
+    preset: ControllerPreset,
+    keys: &KeyNames,
+    has_firearm: bool,
+) -> String {
+    let use_pad = device == ActiveInputDevice::Controller && preset != ControllerPreset::Off;
+    if !use_pad {
+        if has_firearm {
+            format!(
+                "[{}] Release   [{}] Throw   [{}] Knockout   [{}] Execute (Gun)",
+                keys.grab, keys.throw, keys.knockout, keys.execute
+            )
+        } else {
+            format!(
+                "[{}] Release   [{}] Throw   [{}] Knockout",
+                keys.grab, keys.throw, keys.knockout
+            )
+        }
+    } else {
+        match (preset, glyph_style) {
+            (ControllerPreset::LbFace, PadGlyphStyle::PlayStation) => {
+                if has_firearm {
+                    String::from("(L1+Tri) Release   (L1+O) Throw   (L1+X) Knockout   (L1+Sq) Execute (Gun)")
+                } else {
+                    String::from("(L1+Tri) Release   (L1+O) Throw   (L1+X) Knockout")
+                }
+            }
+            (ControllerPreset::LbFace, PadGlyphStyle::Xbox) => {
+                if has_firearm {
+                    String::from("(LB+Y) Release   (LB+B) Throw   (LB+A) Knockout   (LB+X) Execute (Gun)")
+                } else {
+                    String::from("(LB+Y) Release   (LB+B) Throw   (LB+A) Knockout")
+                }
+            }
+            (ControllerPreset::Dpad, _) => {
+                if has_firearm {
+                    String::from("(D-Right) Release   (D-Left) Throw   (D-Up) Knockout   (D-Down) Execute (Gun)")
+                } else {
+                    String::from("(D-Right) Release   (D-Left) Throw   (D-Up) Knockout")
+                }
+            }
+            (ControllerPreset::Off, _) => {
+                if has_firearm {
+                    format!(
+                        "[{}] Release   [{}] Throw   [{}] Knockout   [{}] Execute (Gun)",
+                        keys.grab, keys.throw, keys.knockout, keys.execute
+                    )
+                } else {
+                    format!(
+                        "[{}] Release   [{}] Throw   [{}] Knockout",
+                        keys.grab, keys.throw, keys.knockout
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn format_equip_gun_hint(
+    device: ActiveInputDevice,
+    glyph_style: PadGlyphStyle,
+    preset: ControllerPreset,
+    keys: &KeyNames,
+) -> String {
+    let ko_bind = if device == ActiveInputDevice::Controller && preset != ControllerPreset::Off {
+        match (preset, glyph_style) {
+            (ControllerPreset::LbFace, PadGlyphStyle::PlayStation) => String::from("L1+X"),
+            (ControllerPreset::LbFace, PadGlyphStyle::Xbox) => String::from("LB+A"),
+            (ControllerPreset::Dpad, _) => String::from("D-Pad Up"),
+            (ControllerPreset::Off, _) => format!("[{}]", keys.knockout),
+        }
+    } else {
+        format!("[{}]", keys.knockout)
+    };
+    format!("Equip a gun to execute (press {ko_bind} to knock out).")
+}
+
 /// Logical controller buttons merged from `viper::pad::read_game_pad` and GTA VI native controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControllerInput {
     lb: bool,
     face_y: bool,
     face_b: bool,
+    face_a: bool,
     face_x: bool,
     dpad_right: bool,
     dpad_left: bool,
+    dpad_up: bool,
     dpad_down: bool,
 }
 
@@ -391,9 +525,11 @@ impl ControllerInput {
             lb: pad.is_button_down(PadButton::Lb),
             face_y: pad.is_button_down(PadButton::Y),
             face_b: pad.is_button_down(PadButton::B),
+            face_a: pad.is_button_down(PadButton::A),
             face_x: pad.is_button_down(PadButton::X),
             dpad_right: pad.is_button_down(PadButton::Right),
             dpad_left: pad.is_button_down(PadButton::Left),
+            dpad_up: pad.is_button_down(PadButton::Up),
             dpad_down: pad.is_button_down(PadButton::Down),
         }
     }
@@ -405,7 +541,9 @@ impl ControllerInput {
             lb: (bits & (1 << 2)) != 0,
             face_y: (bits & (1 << 4)) != 0,
             face_b: (bits & (1 << 5)) != 0,
+            face_a: (bits & (1 << 6)) != 0,
             face_x: (bits & (1 << 7)) != 0,
+            dpad_up: (bits & (1 << 12)) != 0,
             dpad_right: (bits & (1 << 13)) != 0,
             dpad_down: (bits & (1 << 14)) != 0,
             dpad_left: (bits & (1 << 15)) != 0,
@@ -417,11 +555,25 @@ impl ControllerInput {
             lb: self.lb || other.lb,
             face_y: self.face_y || other.face_y,
             face_b: self.face_b || other.face_b,
+            face_a: self.face_a || other.face_a,
             face_x: self.face_x || other.face_x,
             dpad_right: self.dpad_right || other.dpad_right,
             dpad_left: self.dpad_left || other.dpad_left,
+            dpad_up: self.dpad_up || other.dpad_up,
             dpad_down: self.dpad_down || other.dpad_down,
         }
+    }
+
+    fn any_pressed(self) -> bool {
+        self.lb
+            || self.face_y
+            || self.face_b
+            || self.face_a
+            || self.face_x
+            || self.dpad_right
+            || self.dpad_left
+            || self.dpad_up
+            || self.dpad_down
     }
 }
 
@@ -429,14 +581,16 @@ impl ControllerInput {
 enum ControllerAction {
     GrabOrRelease,
     Throw,
+    Knockout,
     Execute,
 }
 
-/// Edge-triggered controller action detector with 250ms debounce and menu-open suppression.
+/// Edge-triggered controller action detector with debounce and menu-open suppression.
 #[derive(Clone, Copy, Debug, Default)]
 struct ControllerPollState {
     prev_grab: bool,
     prev_throw: bool,
+    prev_knockout: bool,
     prev_execute: bool,
     last_trigger_ms: u64,
     has_triggered: bool,
@@ -451,21 +605,24 @@ impl ControllerPollState {
         menu_blocking: bool,
         now_ms: u64,
     ) -> Option<ControllerAction> {
-        let (raw_grab, raw_throw, raw_exec) = match preset {
+        let (raw_grab, raw_throw, raw_ko, raw_exec) = match preset {
             ControllerPreset::Off => {
                 self.prev_grab = false;
                 self.prev_throw = false;
+                self.prev_knockout = false;
                 self.prev_execute = false;
                 return None;
             }
             ControllerPreset::LbFace => (
                 input.lb && input.face_y,
                 is_holding && input.lb && input.face_b,
+                is_holding && input.lb && input.face_a,
                 is_holding && input.lb && input.face_x,
             ),
             ControllerPreset::Dpad => (
                 input.dpad_right,
                 is_holding && input.dpad_left,
+                is_holding && input.dpad_up,
                 is_holding && input.dpad_down,
             ),
         };
@@ -475,16 +632,19 @@ impl ControllerPollState {
             // is still held never fires a spurious edge on the very next tick.
             self.prev_grab = raw_grab;
             self.prev_throw = raw_throw;
+            self.prev_knockout = raw_ko;
             self.prev_execute = raw_exec;
             return None;
         }
 
         let grab_edge = raw_grab && !self.prev_grab;
         let throw_edge = raw_throw && !self.prev_throw;
+        let ko_edge = raw_ko && !self.prev_knockout;
         let exec_edge = raw_exec && !self.prev_execute;
 
         self.prev_grab = raw_grab;
         self.prev_throw = raw_throw;
+        self.prev_knockout = raw_ko;
         self.prev_execute = raw_exec;
 
         if self.has_triggered && now_ms.saturating_sub(self.last_trigger_ms) < CONTROLLER_DEBOUNCE_MS
@@ -496,6 +656,8 @@ impl ControllerPollState {
             Some(ControllerAction::GrabOrRelease)
         } else if throw_edge {
             Some(ControllerAction::Throw)
+        } else if ko_edge {
+            Some(ControllerAction::Knockout)
         } else if exec_edge {
             Some(ControllerAction::Execute)
         } else {
@@ -881,7 +1043,108 @@ fn f32_sqrt_approx(x: f32) -> f32 {
     g
 }
 
-/// Hostage lifecycle state machine (`Idle -> Holding -> Thrown / Executed / Released -> Idle`).
+/// Returns `true` if a VIper weapon catalog group name represents a firearm (gun) eligible for
+/// lethal Gun Execution, vs melee / thrown / empty hands.
+fn is_weapon_group_firearm(group: &str) -> bool {
+    matches!(
+        group,
+        "Pistol"
+            | "Revolver"
+            | "SMG"
+            | "Shotgun"
+            | "Rifle"
+            | "Sniper"
+            | "Machine gun"
+            | "Heavy"
+            | "Stun gun"
+    )
+}
+
+/// Computes `(muzzle_from, through_head, shot_dir)` for a point-blank gun execution headshot.
+///
+/// Places `muzzle_from` 0.30 m behind the hostage's head along the barrel axis (clear of both
+/// the player's torso capsule and the hostage's skull surface) and overshoots `through_head`
+/// 0.75 m past `SKEL_HEAD` so the swept bullet ray pierces cleanly through the head hitbox,
+/// producing authentic blood splatter and headshot reaction instead of clipping short.
+fn compute_gun_execute_ray(hand_pos: Vec3, head_pos: Vec3, player_fwd: Vec3) -> (Vec3, Vec3, Vec3) {
+    let raw = head_pos - hand_pos;
+    let raw_len = f32_sqrt_approx(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z);
+    let dir = if raw_len.is_finite() && raw_len > 0.04 {
+        Vec3::new(raw.x / raw_len, raw.y / raw_len, raw.z / raw_len)
+    } else {
+        let flen = f32_sqrt_approx(
+            player_fwd.x * player_fwd.x + player_fwd.y * player_fwd.y + player_fwd.z * player_fwd.z,
+        );
+        if flen.is_finite() && flen > 1e-4 {
+            Vec3::new(player_fwd.x / flen, player_fwd.y / flen, player_fwd.z / flen)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        }
+    };
+    let muzzle_from = head_pos - dir * 0.30;
+    let through_head = head_pos + dir * 0.75;
+    (muzzle_from, through_head, dir)
+}
+
+/// Computes `(velocity_kick, head_impulse)` for a lethal headshot execution so the hostage's
+/// head and upper body snap dramatically away from the gunshot instead of silently slumping.
+fn compute_gun_execute_impulse(shot_dir: Vec3) -> (Vec3, Vec3) {
+    let hlen = f32_sqrt_approx(shot_dir.x * shot_dir.x + shot_dir.y * shot_dir.y);
+    let (nx, ny) = if hlen.is_finite() && hlen > 1e-4 {
+        (shot_dir.x / hlen, shot_dir.y / hlen)
+    } else {
+        (0.0, 1.0)
+    };
+    let vel = Vec3::new(nx * 3.8, ny * 3.8, 0.9);
+    let imp = Vec3::new(nx * 7.5, ny * 7.5, 1.6);
+    (vel, imp)
+}
+
+/// Computes strictly non-lethal blunt damage for a Knockout / Pistol-Whip strike.
+///
+/// Always preserves at least [`KNOCKOUT_MIN_REMAINING_HP`] (15 HP) so the hostage stays alive /
+/// unconscious rather than dying, even if they previously absorbed gunfire as a human shield.
+/// Returns `None` if the hostage is already at or below the non-lethal floor.
+fn compute_knockout_damage(current_hp: i32) -> Option<i32> {
+    if current_hp <= KNOCKOUT_MIN_REMAINING_HP {
+        return None;
+    }
+    let headroom = current_hp - KNOCKOUT_MIN_REMAINING_HP;
+    let dmg = headroom.min(KNOCKOUT_MAX_DAMAGE);
+    (dmg > 0).then_some(dmg)
+}
+
+/// Computes `(slump_velocity, head_torque_impulse)` for a non-lethal Knockout / Pistol-Whip.
+///
+/// Drops the hostage heavily forward-left right at the player's feet (distinct from Throw's
+/// high-speed forward launch), applying a high upper-body impulse so their head snaps sideways
+/// and their knees buckle cleanly.
+fn compute_knockout_impulse(player_fwd: Vec3, player_right: Vec3) -> (Vec3, Vec3) {
+    let fx = if player_fwd.x.is_finite() { player_fwd.x } else { 0.0 };
+    let fy = if player_fwd.y.is_finite() { player_fwd.y } else { 1.0 };
+    let rx = if player_right.x.is_finite() { player_right.x } else { 1.0 };
+    let ry = if player_right.y.is_finite() { player_right.y } else { 0.0 };
+    // Direction of the right-to-left strike across their head (slightly forward + left).
+    let dx = fx * 0.55 - rx * 0.83;
+    let dy = fy * 0.55 - ry * 0.83;
+    let len = f32_sqrt_approx(dx * dx + dy * dy);
+    let (nx, ny) = if len > 1e-4 { (dx / len, dy / len) } else { (-0.83, 0.55) };
+    let vel = Vec3::new(nx * 2.4, ny * 2.4, -0.35);
+    let imp = Vec3::new(nx * 6.5, ny * 6.5, -0.8);
+    (vel, imp)
+}
+
+/// Active hostage finisher micro-sequence kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinisherKind {
+    /// Non-lethal pistol-whip (`armed_strike = true`) or elbow strike (`armed_strike = false`).
+    Knockout { armed_strike: bool },
+    /// Lethal point-blank headshot fired with the player's equipped firearm (`weapon_hash`).
+    GunExecute { weapon_hash: u32 },
+}
+
+/// Hostage lifecycle state machine
+/// (`Idle -> Holding -> Finishing / Thrown / KnockedOut / Executed / Released -> Idle`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostagePhase {
     Idle,
@@ -890,7 +1153,20 @@ enum HostagePhase {
         hostage_slot: u32,
         grabbed_ms: u64,
     },
+    Finishing {
+        hostage_addr: usize,
+        hostage_slot: u32,
+        kind: FinisherKind,
+        started_ms: u64,
+        impact_done: bool,
+        impact_ms: u64,
+        verified_lethal: bool,
+        fire_retries: u8,
+    },
     Thrown {
+        ended_ms: u64,
+    },
+    KnockedOut {
         ended_ms: u64,
     },
     Executed {
@@ -922,6 +1198,10 @@ impl HostageStateMachine {
         matches!(self.phase, HostagePhase::Holding { .. })
     }
 
+    fn is_finishing(&self) -> bool {
+        matches!(self.phase, HostagePhase::Finishing { .. })
+    }
+
     fn held_target(&self) -> Option<(usize, u32, u64)> {
         match self.phase {
             HostagePhase::Holding {
@@ -936,8 +1216,17 @@ impl HostageStateMachine {
     fn status_label(&self) -> &'static str {
         match self.phase {
             HostagePhase::Holding { .. } => "Holding Hostage",
+            HostagePhase::Finishing {
+                kind: FinisherKind::Knockout { .. },
+                ..
+            } => "Knocking Out...",
+            HostagePhase::Finishing {
+                kind: FinisherKind::GunExecute { .. },
+                ..
+            } => "Executing (Gun)...",
             HostagePhase::Idle
             | HostagePhase::Thrown { .. }
+            | HostagePhase::KnockedOut { .. }
             | HostagePhase::Executed { .. }
             | HostagePhase::Released { .. } => "Ready",
         }
@@ -947,13 +1236,16 @@ impl HostageStateMachine {
     fn tick(&mut self, now_ms: u64) -> HostagePhase {
         match self.phase {
             HostagePhase::Thrown { ended_ms }
+            | HostagePhase::KnockedOut { ended_ms }
             | HostagePhase::Executed { ended_ms }
             | HostagePhase::Released { ended_ms } => {
                 if now_ms.saturating_sub(ended_ms) >= POST_ACTION_COOLDOWN_MS {
                     self.phase = HostagePhase::Idle;
                 }
             }
-            HostagePhase::Idle | HostagePhase::Holding { .. } => {}
+            HostagePhase::Idle
+            | HostagePhase::Holding { .. }
+            | HostagePhase::Finishing { .. } => {}
         }
         self.phase
     }
@@ -993,25 +1285,88 @@ impl HostageStateMachine {
         }
     }
 
-    /// Transitions `Holding -> Executed`. Returns the previously held `(addr, slot)` if active.
-    fn execute(&mut self, now_ms: u64) -> Option<(usize, u32)> {
+    /// Transitions `Holding -> Finishing(Knockout)`. Works both armed (pistol-whip) and unarmed.
+    fn start_knockout(&mut self, armed_strike: bool, now_ms: u64) -> Option<(usize, u32)> {
         match self.phase {
             HostagePhase::Holding {
                 hostage_addr,
                 hostage_slot,
                 ..
             } => {
-                self.phase = HostagePhase::Executed { ended_ms: now_ms };
+                self.phase = HostagePhase::Finishing {
+                    hostage_addr,
+                    hostage_slot,
+                    kind: FinisherKind::Knockout { armed_strike },
+                    started_ms: now_ms,
+                    impact_done: false,
+                    impact_ms: 0,
+                    verified_lethal: false,
+                    fire_retries: 0,
+                };
                 Some((hostage_addr, hostage_slot))
             }
             _ => None,
         }
     }
 
-    /// Transitions `Holding -> Released`. Returns the previously held `(addr, slot)` if active.
+    /// Transitions `Holding -> Finishing(GunExecute)` ONLY when `firearm_hash` is `Some(hash)`.
+    /// When `firearm_hash` is `None` (unarmed / melee), leaves `Holding` untouched and returns `None`.
+    fn start_gun_execute(
+        &mut self,
+        firearm_hash: Option<u32>,
+        now_ms: u64,
+    ) -> Option<(usize, u32, u32)> {
+        let weapon_hash = firearm_hash?;
+        match self.phase {
+            HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            } => {
+                self.phase = HostagePhase::Finishing {
+                    hostage_addr,
+                    hostage_slot,
+                    kind: FinisherKind::GunExecute { weapon_hash },
+                    started_ms: now_ms,
+                    impact_done: false,
+                    impact_ms: 0,
+                    verified_lethal: false,
+                    fire_retries: 0,
+                };
+                Some((hostage_addr, hostage_slot, weapon_hash))
+            }
+            _ => None,
+        }
+    }
+
+    /// Completes an active `Finishing` sequence into `KnockedOut` or `Executed`.
+    fn complete_finisher(&mut self, now_ms: u64) -> Option<(usize, u32, FinisherKind)> {
+        match self.phase {
+            HostagePhase::Finishing {
+                hostage_addr,
+                hostage_slot,
+                kind,
+                ..
+            } => {
+                self.phase = match kind {
+                    FinisherKind::Knockout { .. } => HostagePhase::KnockedOut { ended_ms: now_ms },
+                    FinisherKind::GunExecute { .. } => HostagePhase::Executed { ended_ms: now_ms },
+                };
+                Some((hostage_addr, hostage_slot, kind))
+            }
+            _ => None,
+        }
+    }
+
+    /// Transitions `Holding` or `Finishing` -> `Released`. Returns `(addr, slot)` if active.
     fn release(&mut self, now_ms: u64) -> Option<(usize, u32)> {
         match self.phase {
             HostagePhase::Holding {
+                hostage_addr,
+                hostage_slot,
+                ..
+            }
+            | HostagePhase::Finishing {
                 hostage_addr,
                 hostage_slot,
                 ..
@@ -1034,7 +1389,7 @@ impl HostageStateMachine {
 // ---------------------------------------------------------------------------
 
 /// Seeds missing `[keys]` entries (`grab_hostage = "2"`, `throw_hostage = "3"`,
-/// `execute_hostage = "4"`) into `mods/viper_hostage_shield.toml`.
+/// `execute_hostage = "4"`, `knockout_hostage = "5"`) into `mods/viper_hostage_shield.toml`.
 /// Never overwrites existing user bindings or `[mod]` settings.
 fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     let (mut cfg, _) = Config::parse(existing);
@@ -1049,6 +1404,10 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     }
     if cfg.get("keys.execute_hostage").is_none() {
         cfg.set("keys.execute_hostage", DEFAULT_KEY_EXECUTE);
+        changed = true;
+    }
+    if cfg.get("keys.knockout_hostage").is_none() {
+        cfg.set("keys.knockout_hostage", DEFAULT_KEY_KNOCKOUT);
         changed = true;
     }
     changed.then(|| cfg.to_toml())
@@ -1454,13 +1813,14 @@ impl Natives {
         }
     }
 
-    fn shoot_bullet(
+    fn shoot_bullet_ex(
         &mut self,
         from: Vec3,
         to: Vec3,
         damage: i32,
         weapon_hash: u32,
         owner: Handle,
+        audible: bool,
     ) -> bool {
         self.ensure();
         if let Some(handler) = self.shoot_ignore {
@@ -1472,7 +1832,7 @@ impl Natives {
                 .bool(true)
                 .u32(weapon_hash)
                 .handle(owner)
-                .bool(true)
+                .bool(audible)
                 .f32(-1.0)
                 .bool(false)
                 .handle(owner)
@@ -1490,7 +1850,7 @@ impl Natives {
                 .bool(true)
                 .u32(weapon_hash)
                 .handle(owner)
-                .bool(true)
+                .bool(audible)
                 .f32(-1.0)
                 .bool(false);
             // SAFETY: handler resolved by hash; 12-slot layout matches verified GTA VI 1.0.2.1 natives.
@@ -1499,6 +1859,56 @@ impl Natives {
         }
         false
     }
+}
+
+/// Returns `true` when `ped` is actively holding a firearm (gun) per GTA VI's verified
+/// `IS_PED_ARMED(handle, 2)` check (`1 = melee`, `2 = guns`, `4 = thrown`).
+fn is_ped_armed_with_gun(ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h).u32(IS_PED_ARMED_GUNS);
+    // SAFETY: verified GTA VI 1.0.2.1 `IS_PED_ARMED` `(Handle, u32) -> bool`.
+    unsafe { raw::call(&viper_rt::layout::game::IS_PED_ARMED, &a, 1) }.bool()
+}
+
+/// Returns the equipped firearm hash when the player is holding a gun, or `None` when unarmed,
+/// holding melee, or holding a thrown item.
+fn player_held_firearm(g: &Game<'_>, me: &Ped<'_>) -> Option<u32> {
+    let w = me.weapon_in_hand().ok().flatten()?;
+    if is_ped_armed_with_gun(me) {
+        return Some(w.hash());
+    }
+    // Fallback for exotic firearms (e.g. heavy / stun gun) via the game's weapon group catalog.
+    let catalog_gun = g
+        .weapons()
+        .iter()
+        .find(|wm| wm.weapon == w)
+        .is_some_and(|wm| is_weapon_group_firearm(&wm.group));
+    catalog_gun.then_some(w.hash())
+}
+
+/// Applies `amount` damage to `target` attributed to `source` and `weapon_hash` via GTA VI's
+/// verified `APPLY_DAMAGE_TO_PED` command (triggers full hit reactions, pain, blood, and proper
+/// crime / wanted attribution).
+fn apply_attributed_damage(target: &Ped<'_>, amount: i32, source: &Ped<'_>, weapon_hash: u32) {
+    if amount <= 0 {
+        return;
+    }
+    let (Ok(th), Ok(sh)) = (target.handle(), source.handle()) else {
+        return;
+    };
+    let mut a = Args::new();
+    a.handle(th)
+        .i32(amount)
+        .i32(-1)
+        .handle(sh)
+        .bool(false)
+        .u32(weapon_hash);
+    // SAFETY: verified GTA VI 1.0.2.1 `APPLY_DAMAGE_TO_PED`
+    // `(Handle ped, i32 damage, i32 bone, Handle source, bool, u32 weapon)`.
+    unsafe { raw::call(&viper_rt::layout::game::APPLY_DAMAGE_TO_PED, &a, 0) };
 }
 
 fn is_ped_human(g: &Game<'_>, ped: &Ped<'_>) -> bool {
@@ -1637,6 +2047,7 @@ fn release_group(g: &Game<'_>, was_hostile: bool) -> Option<RelationshipGroup> {
 struct KeyNames {
     grab: String,
     throw: String,
+    knockout: String,
     execute: String,
 }
 
@@ -1645,6 +2056,7 @@ impl Default for KeyNames {
         Self {
             grab: String::from(DEFAULT_KEY_GRAB),
             throw: String::from(DEFAULT_KEY_THROW),
+            knockout: String::from(DEFAULT_KEY_KNOCKOUT),
             execute: String::from(DEFAULT_KEY_EXECUTE),
         }
     }
@@ -1656,6 +2068,11 @@ struct ModState {
     sm: HostageStateMachine,
     resistance: EscapeResistance,
     pad_poll: ControllerPollState,
+    active_device: ActiveInputDevice,
+    glyph_style: PadGlyphStyle,
+    last_style_check_ms: u64,
+    shown_hold_prompt: Option<String>,
+    hold_prompt_paused_until_ms: u64,
     chord_suppress_until_ms: u64,
     natives: Natives,
     tick_task: Option<TaskId>,
@@ -1678,6 +2095,11 @@ impl ModState {
             sm: HostageStateMachine::default(),
             resistance: EscapeResistance::default(),
             pad_poll: ControllerPollState::default(),
+            active_device: ActiveInputDevice::Keyboard,
+            glyph_style: PadGlyphStyle::Xbox,
+            last_style_check_ms: 0,
+            shown_hold_prompt: None,
+            hold_prompt_paused_until_ms: 0,
             chord_suppress_until_ms: 0,
             natives: Natives::new(),
             tick_task: None,
@@ -1742,6 +2164,18 @@ fn find_live_ped<'g>(g: &'g Game<'g>, addr: usize, slot: u32) -> Option<Ped<'g>>
     }
     for ped in g.peds() {
         if ped.entity().address() == addr && ped.entity().slot() == slot && ped.is_alive() {
+            return Some(ped);
+        }
+    }
+    None
+}
+
+fn find_ped_any_state<'g>(g: &'g Game<'g>, addr: usize, slot: u32) -> Option<Ped<'g>> {
+    if addr == 0 {
+        return None;
+    }
+    for ped in g.peds() {
+        if ped.entity().address() == addr && ped.entity().slot() == slot {
             return Some(ped);
         }
     }
@@ -2039,8 +2473,69 @@ fn find_closest_grabbable_ped<'g>(
 // Override management & hostage actions (Grab, Release, Throw, Execute)
 // ---------------------------------------------------------------------------
 
-fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
-    arm_ik::clear();
+fn clear_hold_prompt(g: &Game<'_>, st: &mut ModState) {
+    if st.shown_hold_prompt.take().is_some() {
+        let _ = g.clear_help_text();
+    }
+}
+
+fn pause_hold_prompt_for_toast(st: &mut ModState, now: u64) {
+    st.shown_hold_prompt = None;
+    st.hold_prompt_paused_until_ms = now.saturating_add(HOLD_PROMPT_TOAST_PAUSE_MS);
+}
+
+fn refresh_glyph_style(g: &Game<'_>, st: &mut ModState, now: u64) {
+    if st.last_style_check_ms == 0 || now.saturating_sub(st.last_style_check_ms) >= STYLE_REFRESH_INTERVAL_MS {
+        st.last_style_check_ms = now;
+        let ps = g
+            .mods()
+            .iter()
+            .any(|(name, _, running)| *running && PS_PROMPTS_MODS.contains(&name.as_str()));
+        st.glyph_style = if ps {
+            PadGlyphStyle::PlayStation
+        } else {
+            PadGlyphStyle::Xbox
+        };
+    }
+}
+
+fn update_hold_prompt(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now: u64) {
+    if viper::host::any_menu_blocking() {
+        clear_hold_prompt(g, st);
+        return;
+    }
+    if now < st.hold_prompt_paused_until_ms {
+        return;
+    }
+    refresh_glyph_style(g, st, now);
+    let has_firearm = player_held_firearm(g, me).is_some();
+    let line = format_hold_prompt(
+        st.active_device,
+        st.glyph_style,
+        st.config.controller_preset,
+        &st.keys,
+        has_firearm,
+    );
+    if st.shown_hold_prompt.as_deref() != Some(line.as_str()) {
+        let _ = g.clear_help_text();
+        if g.help_text_until_cleared(&line).is_ok() {
+            st.shown_hold_prompt = Some(line);
+        }
+    }
+}
+
+fn restore_overrides_ex(
+    g: &Game<'_>,
+    st: &mut ModState,
+    hostage: Option<&Ped<'_>>,
+    clear_right_ik: bool,
+) {
+    if clear_right_ik {
+        arm_ik::clear();
+    } else {
+        arm_ik::clear_left();
+    }
+    clear_hold_prompt(g, st);
     st.resistance.clear();
     if let Some(saved) = st.saved_overrides.take() {
         if let Some(h) = hostage {
@@ -2062,6 +2557,10 @@ fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>)
     }
     st.last_player_hp = None;
     st.hesitated_peds.clear();
+}
+
+fn restore_overrides(g: &Game<'_>, st: &mut ModState, hostage: Option<&Ped<'_>>) {
+    restore_overrides_ex(g, st, hostage, true);
 }
 
 fn sync_shield_multiplier(me: &Ped<'_>, st: &mut ModState) {
@@ -2264,24 +2763,11 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     arm_ik::update(&me, &target, now, 0.0, HOSTAGE_HOLD_OFFSET, bone_world_pos);
 
     let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
-    let preset = state.borrow().config.controller_preset;
-    let disarm_tag = if disarmed { " (disarmed)" } else { "" };
-    let msg = {
-        let st = state.borrow();
-        let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
-        match preset {
-            ControllerPreset::LbFace => {
-                format!("Holding hostage{disarm_tag}! Throw: {j} / L1+O/B | Execute: {x} / L1+Sq/X | Release: {h} / L1+Tri/Y")
-            }
-            ControllerPreset::Dpad => {
-                format!("Holding hostage{disarm_tag}! Throw: {j} / D-Left | Execute: {x} / D-Down | Release: {h} / D-Right")
-            }
-            ControllerPreset::Off => {
-                format!("Holding hostage{disarm_tag}! {j}: Throw | {x}: Execute | {h}: Release")
-            }
-        }
-    };
-    let _ = g.notify(&msg);
+    {
+        let mut st = state.borrow_mut();
+        st.hold_prompt_paused_until_ms = 0;
+        update_hold_prompt(g, &me, &mut st, now);
+    }
     viper::log!(
         "hostage-shield v{MOD_VERSION}: grabbed hostage addr={addr:#x} hostile={hostage_was_hostile} armed={} disarmed={disarmed} dropped={:#x} removed={} tough={tough_hostage}",
         disarm_report.was_armed,
@@ -2358,67 +2844,477 @@ fn action_throw_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
     Ok(())
 }
 
-fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
+fn action_knockout_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let now = g.now_ms();
-    let held = {
-        let mut st = state.borrow_mut();
-        st.sm.execute(now)
+    let Ok(me) = g.player() else {
+        return Ok(());
     };
-    let Some((addr, slot)) = held else {
-        let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+    let armed_strike = player_held_firearm(g, &me).is_some();
+    let started = {
+        let mut st = state.borrow_mut();
+        st.sm.start_knockout(armed_strike, now)
+    };
+    let Some((addr, slot)) = started else {
+        if !state.borrow().sm.is_finishing() {
+            let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+        }
         return Ok(());
     };
 
-    let hostage = find_live_ped(g, addr, slot);
     {
         let mut st = state.borrow_mut();
-        restore_overrides(g, &mut st, hostage.as_ref());
+        clear_hold_prompt(g, &mut st);
+    }
+    let head = find_live_ped(g, addr, slot).and_then(|h| bone_world_pos(&h, skel_bones::SKEL_HEAD));
+    arm_ik::update_right_arm_finisher(
+        &me,
+        head,
+        arm_ik::RightArmPose::KnockoutWindup,
+        0.85,
+        HOSTAGE_HOLD_OFFSET,
+    );
+    viper::log!(
+        "hostage-shield v{MOD_VERSION}: started knockout finisher (armed_strike={armed_strike})"
+    );
+    ensure_tick_loop(g, state);
+    Ok(())
+}
+
+fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
+    let now = g.now_ms();
+    let Ok(me) = g.player() else {
+        return Ok(());
+    };
+    if !state.borrow().sm.is_holding() {
+        if !state.borrow().sm.is_finishing() {
+            let _ = g.notify("Hostage Shield: you are not holding a hostage.");
+        }
+        return Ok(());
     }
 
-    if let Some(h) = hostage {
-        let me = g.player()?;
-        let _ = h.set_can_ragdoll(true);
-        let _ = h.clear_tasks();
-
-        // Point-blank shot from player's right hand into hostage's head/upper torso.
-        let weapon_hash = me
-            .weapon_in_hand()
-            .ok()
-            .flatten()
-            .map(|w| w.hash())
-            .unwrap_or(FALLBACK_PISTOL_HASH);
-
-        let target_pos = bone_world_pos(&h, skel_bones::SKEL_HEAD)
-            .or_else(|| h.position().ok().map(|p| Vec3::new(p.x, p.y, p.z + 0.55)))
-            .unwrap_or(Vec3::ZERO);
-
-        let muzzle_pos = bone_world_pos(&me, skel_bones::SKEL_R_HAND)
-            .or_else(|| {
-                me.position()
-                    .ok()
-                    .map(|p| Vec3::new(p.x, p.y, p.z + 0.50))
-            })
-            .unwrap_or(target_pos);
-
-        let fired = if let Ok(owner) = me.handle() {
-            state
-                .borrow_mut()
-                .natives
-                .shoot_bullet(muzzle_pos, target_pos, 500, weapon_hash, owner)
-        } else {
-            false
+    let firearm = player_held_firearm(g, &me);
+    if firearm.is_none() {
+        let hint = {
+            let mut st = state.borrow_mut();
+            refresh_glyph_style(g, &mut st, now);
+            pause_hold_prompt_for_toast(&mut st, now);
+            format_equip_gun_hint(
+                st.active_device,
+                st.glyph_style,
+                st.config.controller_preset,
+                &st.keys,
+            )
         };
+        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
+        let _ = g.notify(&hint);
+        viper::log!("hostage-shield v{MOD_VERSION}: gun execute gated (no firearm equipped)");
+        return Ok(());
+    }
 
-        // Ensure lethal execution even if bullet hit detection was blocked by close capsule overlap.
-        if !fired || !h.death_state().is_ok_and(|d| d.is_dead()) {
-            let _ = h.kill();
+    let started = {
+        let mut st = state.borrow_mut();
+        st.sm.start_gun_execute(firearm, now)
+    };
+    let Some((addr, slot, weapon_hash)) = started else {
+        return Ok(());
+    };
+
+    {
+        let mut st = state.borrow_mut();
+        clear_hold_prompt(g, &mut st);
+    }
+    let head = find_live_ped(g, addr, slot).and_then(|h| bone_world_pos(&h, skel_bones::SKEL_HEAD));
+    arm_ik::update_right_arm_finisher(
+        &me,
+        head,
+        arm_ik::RightArmPose::GunAimAtHead,
+        0.95,
+        HOSTAGE_HOLD_OFFSET,
+    );
+    viper::log!(
+        "hostage-shield v{MOD_VERSION}: started gun execute finisher (weapon={weapon_hash:#010x})"
+    );
+    ensure_tick_loop(g, state);
+    Ok(())
+}
+
+/// Advances an active `HostagePhase::Finishing` micro-sequence (Non-Lethal Knockout or Lethal
+/// Gun Execution) across frames so right-arm wind-up, real live gunshot / blunt impact, recoil
+/// follow-through, and delayed lethal confirmation all run smoothly without ever stalling.
+fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
+    let phase = state.borrow().sm.phase;
+    let HostagePhase::Finishing {
+        hostage_addr,
+        hostage_slot,
+        kind,
+        started_ms,
+        impact_done,
+        impact_ms,
+        verified_lethal,
+        fire_retries,
+    } = phase
+    else {
+        return;
+    };
+
+    let elapsed_ms = now.saturating_sub(started_ms);
+    let Ok(me) = g.player() else {
+        let mut st = state.borrow_mut();
+        restore_overrides(g, &mut st, None);
+        let _ = st.sm.release(now);
+        return;
+    };
+
+    // Hard safety watchdog: never stay trapped in `Finishing` under any circumstance.
+    if elapsed_ms >= FINISHER_SAFETY_TIMEOUT_MS {
+        let hostage = find_ped_any_state(g, hostage_addr, hostage_slot);
+        let mut st = state.borrow_mut();
+        restore_overrides(g, &mut st, hostage.as_ref());
+        let _ = st.sm.complete_finisher(now);
+        viper::log!("hostage-shield v{MOD_VERSION}: finisher safety timeout completed cleanly");
+        return;
+    }
+
+    match kind {
+        FinisherKind::Knockout { armed_strike } => {
+            let hostage = find_live_ped(g, hostage_addr, hostage_slot);
+            if !impact_done {
+                let Some(h) = hostage else {
+                    let mut st = state.borrow_mut();
+                    restore_overrides(g, &mut st, None);
+                    let _ = st.sm.complete_finisher(now);
+                    return;
+                };
+                let head = bone_world_pos(&h, skel_bones::SKEL_HEAD);
+                if elapsed_ms < KNOCKOUT_WINDUP_MS {
+                    arm_ik::update(
+                        &me,
+                        &h,
+                        now,
+                        1.0,
+                        HOSTAGE_HOLD_OFFSET,
+                        bone_world_pos,
+                    );
+                    let t = (elapsed_ms as f32 / KNOCKOUT_WINDUP_MS as f32).clamp(0.25, 1.0);
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        head,
+                        arm_ik::RightArmPose::KnockoutWindup,
+                        t,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                    return;
+                }
+                if elapsed_ms < KNOCKOUT_IMPACT_MS {
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        head,
+                        arm_ik::RightArmPose::KnockoutStrike,
+                        1.0,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                    return;
+                }
+
+                // Impact frame: detach hostage, keep right-arm strike follow-through, and apply
+                // non-lethal blunt melee damage + crisp upper-body knockout crumple!
+                {
+                    let mut st = state.borrow_mut();
+                    restore_overrides_ex(g, &mut st, Some(&h), false);
+                }
+                arm_ik::update_right_arm_finisher(
+                    &me,
+                    head,
+                    arm_ik::RightArmPose::KnockoutStrike,
+                    1.0,
+                    HOSTAGE_HOLD_OFFSET,
+                );
+
+                let _ = h.set_can_ragdoll(true);
+                let _ = h.clear_tasks();
+                let [right, fwd, _] = me.basis().unwrap_or([
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ]);
+
+                // Nudge slightly out of the player's capsule so the ragdoll crumple doesn't snag.
+                if let (Ok(my_pos), Ok(h_pos)) = (me.position(), h.position()) {
+                    if my_pos.distance(h_pos) < 0.42 {
+                        let sep = Vec3::new(
+                            h_pos.x + fwd.x * 0.20 - right.x * 0.14,
+                            h_pos.y + fwd.y * 0.20 - right.y * 0.14,
+                            h_pos.z + 0.04,
+                        );
+                        let _ = h.entity().set_position(sep);
+                    }
+                }
+
+                // Strictly non-lethal blunt melee strike: triggers real melee reaction + stun
+                // while guaranteeing remaining HP >= KNOCKOUT_MIN_REMAINING_HP (never kills!).
+                let pre_hp = h.health().unwrap_or(100);
+                if let Some(dmg) = compute_knockout_damage(pre_hp) {
+                    apply_attributed_damage(&h, dmg, &me, WEAPON_UNARMED_HASH);
+                }
+                if h.is_alive() {
+                    if let Ok(post_hp) = h.health() {
+                        if post_hp > 0 && post_hp < KNOCKOUT_MIN_REMAINING_HP {
+                            let _ = h.set_health(KNOCKOUT_MIN_REMAINING_HP);
+                        }
+                    }
+                }
+
+                let (slump_vel, head_imp) = compute_knockout_impulse(fwd, right);
+                let _ = h.entity().activate_physics();
+                let _ = h.entity().set_velocity(slump_vel);
+                let _ = h.entity().apply_force(
+                    Force::Impulse,
+                    head_imp,
+                    Vec3::new(0.0, 0.0, 0.55),
+                    false,
+                );
+                // Keep them dazed/stunned where they drop instead of sprinting away immediately.
+                let _ = h.stand_still(Some(KNOCKOUT_STUN_MS));
+
+                let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_OK);
+                let msg = if armed_strike {
+                    "Hostage pistol-whipped (knocked out)."
+                } else {
+                    "Hostage knocked out."
+                };
+                let _ = g.notify(msg);
+                viper::log!(
+                    "hostage-shield v{MOD_VERSION}: knocked out hostage (armed_strike={armed_strike} pre_hp={pre_hp} post_hp={:?} ds={:?})",
+                    h.health().ok(),
+                    h.death_state().ok()
+                );
+
+                if let HostagePhase::Finishing {
+                    impact_done: ref mut done,
+                    impact_ms: ref mut ims,
+                    ..
+                } = state.borrow_mut().sm.phase
+                {
+                    *done = true;
+                    *ims = now;
+                }
+            } else {
+                let since_impact = now.saturating_sub(impact_ms);
+                if since_impact >= KNOCKOUT_FOLLOWTHROUGH_MS {
+                    arm_ik::clear();
+                    let _ = state.borrow_mut().sm.complete_finisher(now);
+                } else {
+                    let fade = 1.0 - (since_impact as f32 / KNOCKOUT_FOLLOWTHROUGH_MS as f32).clamp(0.0, 1.0);
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        None,
+                        arm_ik::RightArmPose::KnockoutStrike,
+                        fade,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                }
+            }
+        }
+        FinisherKind::GunExecute { weapon_hash } => {
+            if !impact_done {
+                // Keep gun triggers suppressed during the brief 140 ms barrel-raise wind-up.
+                controls::disable(g, controls::ATTACK);
+                controls::disable(g, CTRL_ATTACK2);
+
+                let Some(h) = find_live_ped(g, hostage_addr, hostage_slot) else {
+                    let mut st = state.borrow_mut();
+                    restore_overrides(g, &mut st, None);
+                    let _ = st.sm.complete_finisher(now);
+                    return;
+                };
+                let head_pos = bone_world_pos(&h, skel_bones::SKEL_HEAD)
+                    .or_else(|| h.position().ok().map(|p| Vec3::new(p.x, p.y, p.z + 0.62)))
+                    .unwrap_or(Vec3::ZERO);
+
+                if elapsed_ms < GUN_EXECUTE_WINDUP_MS {
+                    arm_ik::update(
+                        &me,
+                        &h,
+                        now,
+                        1.0,
+                        HOSTAGE_HOLD_OFFSET,
+                        bone_world_pos,
+                    );
+                    let t = (elapsed_ms as f32 / GUN_EXECUTE_WINDUP_MS as f32).clamp(0.35, 1.0);
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        Some(head_pos),
+                        arm_ik::RightArmPose::GunAimAtHead,
+                        t,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                    let mut st = state.borrow_mut();
+                    st.facial.pose.intensity = 1.0;
+                    let _ = st.facial.apply_to_ped(&h, 0.5);
+                    return;
+                }
+
+                // Detach hostage once right before the live gunshot so bullet collision, blood
+                // splatter, and ragdoll headshot physics resolve cleanly on a free ped.
+                if fire_retries == 0 {
+                    {
+                        let mut st = state.borrow_mut();
+                        restore_overrides_ex(g, &mut st, Some(&h), false);
+                    }
+                    let _ = h.set_can_ragdoll(true);
+                    let _ = h.clear_tasks();
+                    let _ = h.entity().activate_physics();
+                    if let (Ok(my_pos), Ok(h_pos), Ok([_, fwd, _])) =
+                        (me.position(), h.position(), me.basis())
+                    {
+                        if my_pos.distance(h_pos) < 0.34 {
+                            let sep = Vec3::new(
+                                h_pos.x + fwd.x * 0.14,
+                                h_pos.y + fwd.y * 0.14,
+                                h_pos.z,
+                            );
+                            let _ = h.entity().set_position(sep);
+                        }
+                    }
+                }
+
+                let hand_pos = bone_world_pos(&me, skel_bones::SKEL_R_HAND).unwrap_or_else(|| {
+                    let [right, fwd, up] = me.basis().unwrap_or([
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 1.0, 0.0),
+                        Vec3::new(0.0, 0.0, 1.0),
+                    ]);
+                    me.position()
+                        .map(|p| p + fwd * 0.22 + right * 0.12 + up * 0.54)
+                        .unwrap_or(head_pos)
+                });
+                let player_fwd = me
+                    .basis()
+                    .map(|b| b[1])
+                    .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+                let (muzzle_from, through_head, shot_dir) =
+                    compute_gun_execute_ray(hand_pos, head_pos, player_fwd);
+
+                // 1. Fire directly through the player's actual equipped `CWeapon` for authentic
+                //    muzzle flash, weapon gunshot report, slide kick, shell casing, and crime/wanted
+                //    reaction. Retry up to `GUN_EXECUTE_MAX_FIRE_RETRIES` ticks if world-update is busy.
+                let real_gun_fired = match me.fire_round_at(through_head) {
+                    Ok(true) => true,
+                    Ok(false) if fire_retries < GUN_EXECUTE_MAX_FIRE_RETRIES => {
+                        arm_ik::update_right_arm_finisher(
+                            &me,
+                            Some(head_pos),
+                            arm_ik::RightArmPose::GunAimAtHead,
+                            1.0,
+                            HOSTAGE_HOLD_OFFSET,
+                        );
+                        if let HostagePhase::Finishing {
+                            fire_retries: ref mut retries,
+                            ..
+                        } = state.borrow_mut().sm.phase
+                        {
+                            *retries = retries.saturating_add(1);
+                        }
+                        return;
+                    }
+                    _ => false,
+                };
+
+                // 2. Fire guaranteed point-blank overshooting headshot bullet through `SKEL_HEAD`
+                //    (audible when `fire_round_at` wasn't able to fire, silent backup tracer when
+                //    the real gun already rang out so audio never doubles!).
+                let script_bullet_fired = if let Ok(owner) = me.handle() {
+                    state.borrow_mut().natives.shoot_bullet_ex(
+                        muzzle_from,
+                        through_head,
+                        500,
+                        weapon_hash,
+                        owner,
+                        !real_gun_fired,
+                    )
+                } else {
+                    false
+                };
+
+                // 3. Apply sharp directional headshot impulse so the hostage snaps violently away
+                //    from the shot instead of slumping straight down like a faint!
+                let (vel_kick, head_imp) = compute_gun_execute_impulse(shot_dir);
+                let _ = h.entity().set_velocity(vel_kick);
+                let _ = h.entity().apply_force(
+                    Force::Impulse,
+                    head_imp,
+                    Vec3::new(0.0, 0.0, 0.62),
+                    false,
+                );
+
+                // 4. Kick right arm upward into gun recoil while releasing left arm cleanly.
+                arm_ik::clear_left();
+                arm_ik::update_right_arm_finisher(
+                    &me,
+                    Some(head_pos),
+                    arm_ik::RightArmPose::GunRecoil,
+                    1.0,
+                    HOSTAGE_HOLD_OFFSET,
+                );
+
+                let _ = g.notify("Hostage executed.");
+                viper::log!(
+                    "hostage-shield v{MOD_VERSION}: fired gun execute (weapon={weapon_hash:#010x} real_gun={real_gun_fired} script_bullet={script_bullet_fired} retries={fire_retries})"
+                );
+
+                if let HostagePhase::Finishing {
+                    impact_done: ref mut done,
+                    impact_ms: ref mut ims,
+                    ..
+                } = state.borrow_mut().sm.phase
+                {
+                    *done = true;
+                    *ims = now;
+                }
+            } else {
+                let since_shot = now.saturating_sub(impact_ms);
+
+                // Delayed lethal verification (90 ms after the live shot so blood, headshot
+                // physics, and wanted reaction happen from the real bullet rather than a same-frame
+                // silent `kill()`). Only intervenes if a high-HP / armored target somehow survived.
+                if !verified_lethal && since_shot >= GUN_EXECUTE_VERIFY_DELAY_MS {
+                    if let Some(h) = find_ped_any_state(g, hostage_addr, hostage_slot) {
+                        let already_dead = h.death_state().is_ok_and(|d| d.is_dead())
+                            || h.health().is_ok_and(|hp| hp <= 0);
+                        if !already_dead {
+                            apply_attributed_damage(&h, 500, &me, weapon_hash);
+                            let still_alive = !h.death_state().is_ok_and(|d| d.is_dead())
+                                && h.health().is_ok_and(|hp| hp > 0);
+                            if still_alive {
+                                let _ = h.kill();
+                            }
+                        }
+                    }
+                    if let HostagePhase::Finishing {
+                        verified_lethal: ref mut vl,
+                        ..
+                    } = state.borrow_mut().sm.phase
+                    {
+                        *vl = true;
+                    }
+                }
+
+                if since_shot >= GUN_EXECUTE_RECOIL_MS {
+                    arm_ik::clear();
+                    let _ = state.borrow_mut().sm.complete_finisher(now);
+                } else {
+                    let fade = 1.0 - (since_shot as f32 / GUN_EXECUTE_RECOIL_MS as f32).clamp(0.0, 1.0);
+                    arm_ik::update_right_arm_finisher(
+                        &me,
+                        None,
+                        arm_ik::RightArmPose::GunRecoil,
+                        fade,
+                        HOSTAGE_HOLD_OFFSET,
+                    );
+                }
+            }
         }
     }
-
-    let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
-    let _ = g.notify("Hostage executed.");
-    viper::log!("hostage-shield v{MOD_VERSION}: executed hostage");
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2437,6 +3333,8 @@ fn read_native_controller_input(g: &Game<'_>, natives: &mut Natives) -> Controll
         face_b: ctrl_down(g, natives, controls::RELOAD)
             || ctrl_down(g, natives, CTRL_MELEE_ATTACK_LIGHT)
             || ctrl_down(g, natives, CTRL_FRONTEND_CANCEL),
+        face_a: ctrl_down(g, natives, controls::SPRINT)
+            || ctrl_down(g, natives, controls::FRONTEND_ACCEPT),
         face_x: ctrl_down(g, natives, controls::JUMP)
             || ctrl_down(g, natives, CTRL_MELEE_BLOCK)
             || ctrl_down(g, natives, CTRL_FRONTEND_X),
@@ -2444,13 +3342,15 @@ fn read_native_controller_input(g: &Game<'_>, natives: &mut Natives) -> Controll
             || ctrl_down(g, natives, CTRL_FRONTEND_RIGHT),
         dpad_left: ctrl_down(g, natives, CTRL_DETONATE)
             || ctrl_down(g, natives, CTRL_FRONTEND_LEFT),
+        dpad_up: ctrl_down(g, natives, controls::PHONE)
+            || ctrl_down(g, natives, CTRL_FRONTEND_UP),
         dpad_down: ctrl_down(g, natives, CTRL_CHARACTER_WHEEL)
             || ctrl_down(g, natives, CTRL_HUD_SPECIAL)
             || ctrl_down(g, natives, CTRL_FRONTEND_DOWN),
     }
 }
 
-fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool) {
+fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool, suppress_face_a: bool) {
     // Use targeted `controls::disable` (never `disable_with_related` on melee/shoot) so holding
     // `L1/LB` never disables `INPUT_AIM` (L2/LT) or `INPUT_ATTACK` (R2/RT)!
     if suppress_wheel {
@@ -2462,6 +3362,10 @@ fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool) {
     controls::disable(g, controls::JUMP);
     controls::disable(g, CTRL_MELEE_ATTACK_LIGHT);
     controls::disable(g, CTRL_MELEE_BLOCK);
+    if suppress_face_a {
+        controls::disable(g, controls::SPRINT);
+        controls::disable(g, controls::FRONTEND_ACCEPT);
+    }
 }
 
 fn has_nearby_ped_candidate(g: &Game<'_>, me: &Ped<'_>, max_range_m: f32) -> bool {
@@ -2514,6 +3418,13 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
     let pad_input = ControllerInput::from_pad(&pad);
     let raw_pad_input = read_game_pad_devices_input();
     let physical_pad = pad_input.merge(raw_pad_input);
+    let pad_stick_or_trig = pad.left_trigger > 40
+        || pad.right_trigger > 40
+        || pad.left_stick_x.unsigned_abs() > 12_000
+        || pad.left_stick_y.unsigned_abs() > 12_000;
+    if physical_pad.any_pressed() || pad_stick_or_trig {
+        state.borrow_mut().active_device = ActiveInputDevice::Controller;
+    }
     let native_input = {
         let mut st = state.borrow_mut();
         read_native_controller_input(g, &mut st.natives)
@@ -2522,7 +3433,13 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
 
     // Suppress conflicting controls during the brief post-chord tail window.
     if !menu_blocking && now < suppress_until_ms {
-        suppress_lb_chord_controls(g, true);
+        suppress_lb_chord_controls(g, true, true);
+    }
+
+    // In D-Pad preset while holding a hostage, suppress phone open so D-Pad Up triggers Knockout.
+    if !menu_blocking && preset == ControllerPreset::Dpad && is_holding {
+        controls::disable(g, controls::PHONE);
+        controls::disable(g, CTRL_FRONTEND_UP);
     }
 
     let action = {
@@ -2544,15 +3461,16 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
                 // Always suppress weapon wheel when physical pad LB is down (unaffected by native disable)
                 // or when a chord action just fired; always suppress face-button gameplay actions.
                 let suppress_wheel = physical_pad.lb || action.is_some();
-                suppress_lb_chord_controls(g, suppress_wheel);
+                suppress_lb_chord_controls(g, suppress_wheel, is_holding);
             }
         }
     }
 
     if let Some(act) = action {
+        state.borrow_mut().active_device = ActiveInputDevice::Controller;
         if preset == ControllerPreset::LbFace {
             state.borrow_mut().chord_suppress_until_ms = now.saturating_add(CHORD_SUPPRESS_TAIL_MS);
-            suppress_lb_chord_controls(g, true);
+            suppress_lb_chord_controls(g, true, is_holding);
         }
         match act {
             ControllerAction::GrabOrRelease => {
@@ -2569,6 +3487,11 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
             ControllerAction::Throw => {
                 if is_holding {
                     action_throw_hostage(g, state)?;
+                }
+            }
+            ControllerAction::Knockout => {
+                if is_holding {
+                    action_knockout_hostage(g, state)?;
                 }
             }
             ControllerAction::Execute => {
@@ -2687,6 +3610,12 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     // Poll PS5 DualSense / Xbox / native gameplay controller shortcuts every frame.
     let _ = poll_controller_actions(g, state, now);
 
+    // Advance any active Knockout / Gun Execution finisher sequence first.
+    if state.borrow().sm.is_finishing() {
+        tick_finisher(g, state, now);
+        return Ok(Flow::Continue);
+    }
+
     let held = {
         let mut st = state.borrow_mut();
         st.sm.tick(now);
@@ -2694,6 +3623,8 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     };
 
     let Some((hostage_addr, hostage_slot, grabbed_ms)) = held else {
+        let mut st = state.borrow_mut();
+        clear_hold_prompt(g, &mut st);
         return Ok(Flow::Continue);
     };
 
@@ -2762,7 +3693,8 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     };
     match tick_outcome {
         EscapeOutcome::WarnStruggling => {
-            let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+            pause_hold_prompt_for_toast(&mut state.borrow_mut(), now);
+            let _ = g.notify("Hostage is struggling! Aim steady, throw, knock out, or execute!");
             let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
         }
         EscapeOutcome::BreakFreeAndReverse => {
@@ -2840,7 +3772,8 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
                         return Ok(Flow::Continue);
                     }
                     EscapeOutcome::WarnStruggling => {
-                        let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+                        pause_hold_prompt_for_toast(&mut state.borrow_mut(), now);
+                        let _ = g.notify("Hostage is struggling! Aim steady, throw, knock out, or execute!");
                         let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
                     }
                     EscapeOutcome::Hold => {}
@@ -2993,7 +3926,8 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
 
     match hit_outcome {
         EscapeOutcome::WarnStruggling => {
-            let _ = g.notify("Hostage is struggling! Aim steady, throw, or execute!");
+            pause_hold_prompt_for_toast(&mut state.borrow_mut(), now);
+            let _ = g.notify("Hostage is struggling! Aim steady, throw, knock out, or execute!");
             let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
         }
         EscapeOutcome::BreakFreeAndReverse => {
@@ -3006,6 +3940,13 @@ fn tick_hostage_hold(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     if shield_enabled {
         let mut st = state.borrow_mut();
         apply_cop_hesitation(g, &me, hostage_addr, &mut st, now);
+    }
+
+    // 6. Keep the live device-aware button prompt synced (automatically shows `Execute (Gun)`
+    //    when a firearm is equipped, and adapts to Keyboard vs PS5/Xbox controller!).
+    {
+        let mut st = state.borrow_mut();
+        update_hold_prompt(g, &me, &mut st, now);
     }
 
     Ok(Flow::Continue)
@@ -3053,7 +3994,12 @@ impl HostageMenu {
         } else {
             st.sm.status_label()
         };
-        let KeyNames { grab: h, throw: j, execute: x } = &st.keys;
+        let KeyNames {
+            grab: h,
+            throw: j,
+            knockout: k,
+            execute: x,
+        } = &st.keys;
         let grab_label = match (holding, cfg.controller_preset.grab_hint()) {
             (true, Some(pad)) => format!("Release Hostage ({h} / {pad})"),
             (true, None) => format!("Release Hostage ({h})"),
@@ -3064,16 +4010,20 @@ impl HostageMenu {
             Some(pad) => format!("Throw Hostage ({j} / {pad})"),
             None => format!("Throw Hostage ({j})"),
         };
+        let knockout_label = match cfg.controller_preset.knockout_hint() {
+            Some(pad) => format!("Knockout Hostage ({k} / {pad})"),
+            None => format!("Knockout Hostage ({k})"),
+        };
         let execute_label = match cfg.controller_preset.execute_hint() {
-            Some(pad) => format!("Execute Hostage ({x} / {pad})"),
-            None => format!("Execute Hostage ({x})"),
+            Some(pad) => format!("Execute with Gun ({x} / {pad})"),
+            None => format!("Execute with Gun ({x})"),
         };
         let controller_desc = match cfg.controller_preset {
             ControllerPreset::LbFace => {
-                "PS5 & Xbox: Hold L1/LB + Tri/Y (Grab/Release), O/B (Throw), Sq/X (Execute)."
+                "PS5 & Xbox: Hold L1/LB + Tri/Y (Grab/Release), O/B (Throw), X/A (Knockout), Sq/X (Execute Gun)."
             }
             ControllerPreset::Dpad => {
-                "PS5 & Xbox: D-Pad Right (Grab/Release), D-Pad Left (Throw), D-Pad Down (Execute)."
+                "PS5 & Xbox: D-Right (Grab/Release), D-Left (Throw), D-Up (Knockout), D-Down (Execute Gun)."
             }
             ControllerPreset::Off => {
                 "Controller shortcuts disabled. Cycle to enable PS5 / Xbox presets."
@@ -3088,8 +4038,10 @@ impl HostageMenu {
                 .description("Grab the closest human ped on foot, or release your current hostage."),
             Row::action(throw_label)
                 .description("Shove and launch your held hostage forward into enemies or out of the way."),
+            Row::action(knockout_label)
+                .description("Non-lethal pistol-whip or elbow strike to knock your hostage out cold while keeping them alive."),
             Row::action(execute_label)
-                .description("Fire a point-blank shot into your held hostage and release them."),
+                .description("Requires a gun: raises your barrel to the hostage's head and fires a lethal headshot."),
             Row::toggle("Disarm Hostage on Grab", cfg.disarm_on_grab)
                 .description("Drops and strips an armed hostage's weapons on grab so police cannot pull a gun on you."),
             Row::action("Escape Difficulty")
@@ -3135,6 +4087,9 @@ impl MenuHandler for HostageMenu {
             }
             ROW_THROW => {
                 action_throw_hostage(g, &self.state)?;
+            }
+            ROW_KNOCKOUT => {
+                action_knockout_hostage(g, &self.state)?;
             }
             ROW_EXECUTE => {
                 action_execute_hostage(g, &self.state)?;
@@ -3220,25 +4175,36 @@ fn register(m: &mut Mod) {
         state.borrow_mut().keys = KeyNames {
             grab: label("grab_hostage", DEFAULT_KEY_GRAB),
             throw: label("throw_hostage", DEFAULT_KEY_THROW),
+            knockout: label("knockout_hostage", DEFAULT_KEY_KNOCKOUT),
             execute: label("execute_hostage", DEFAULT_KEY_EXECUTE),
         };
     }
     {
         let st = Rc::clone(&state);
         hotkeys::action_now(m, keys.as_ref(), "grab_hostage", Chord::new(Key::D2), move |g| {
+            st.borrow_mut().active_device = ActiveInputDevice::Keyboard;
             action_grab_or_release(g, &st)
         });
     }
     {
         let st = Rc::clone(&state);
         hotkeys::action_now(m, keys.as_ref(), "throw_hostage", Chord::new(Key::D3), move |g| {
+            st.borrow_mut().active_device = ActiveInputDevice::Keyboard;
             action_throw_hostage(g, &st)
         });
     }
     {
         let st = Rc::clone(&state);
         hotkeys::action_now(m, keys.as_ref(), "execute_hostage", Chord::new(Key::D4), move |g| {
+            st.borrow_mut().active_device = ActiveInputDevice::Keyboard;
             action_execute_hostage(g, &st)
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        hotkeys::action_now(m, keys.as_ref(), "knockout_hostage", Chord::new(Key::D5), move |g| {
+            st.borrow_mut().active_device = ActiveInputDevice::Keyboard;
+            action_knockout_hostage(g, &st)
         });
     }
 
@@ -3253,9 +4219,10 @@ fn register(m: &mut Mod) {
             let preset = st.borrow().config.controller_preset.label();
             let k = &st.borrow().keys;
             viper::log!(
-                "hostage-shield v{MOD_VERSION}: ready ({} grab/release, {} throw, {} execute; controller={preset})",
+                "hostage-shield v{MOD_VERSION}: ready ({} grab/release, {} throw, {} knockout, {} execute gun; controller={preset})",
                 k.grab,
                 k.throw,
+                k.knockout,
                 k.execute
             );
             Ok(())
@@ -3338,20 +4305,47 @@ mod tests {
         assert!(!sm.grab(0x5678, 8, 1600)); // still in 350ms post-action cooldown
         assert_eq!(sm.tick(1850), HostagePhase::Idle);
 
-        // Idle -> Holding -> Executed -> Idle
+        // Idle -> Holding -> Finishing(GunExecute) -> Executed -> Idle
         assert!(sm.grab(0x2222, 9, 1900));
-        assert_eq!(sm.execute(2100), Some((0x2222, 9)));
-        assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2100 });
-        assert_eq!(sm.tick(2500), HostagePhase::Idle);
+        // Unarmed gun execute is strictly rejected and keeps Holding intact.
+        assert_eq!(sm.start_gun_execute(None, 2000), None);
+        assert!(sm.is_holding());
+        // Armed gun execute transitions cleanly through Finishing -> Executed -> Idle.
+        assert_eq!(
+            sm.start_gun_execute(Some(0x1B06_D571), 2100),
+            Some((0x2222, 9, 0x1B06_D571))
+        );
+        assert!(sm.is_finishing());
+        assert!(!sm.is_holding());
+        assert_eq!(sm.status_label(), "Executing (Gun)...");
+        assert_eq!(
+            sm.complete_finisher(2380),
+            Some((0x2222, 9, FinisherKind::GunExecute { weapon_hash: 0x1B06_D571 }))
+        );
+        assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2380 });
+        assert_eq!(sm.tick(2550), HostagePhase::Idle);
+
+        // Idle -> Holding -> Finishing(Knockout) -> KnockedOut -> Idle
+        assert!(sm.grab(0x2555, 12, 2600));
+        assert_eq!(sm.start_knockout(true, 2700), Some((0x2555, 12)));
+        assert!(sm.is_finishing());
+        assert_eq!(sm.status_label(), "Knocking Out...");
+        assert_eq!(
+            sm.complete_finisher(2960),
+            Some((0x2555, 12, FinisherKind::Knockout { armed_strike: true }))
+        );
+        assert_eq!(sm.phase(), HostagePhase::KnockedOut { ended_ms: 2960 });
+        assert!(!sm.can_grab(3050)); // still in 150ms post-action cooldown
+        assert_eq!(sm.tick(3120), HostagePhase::Idle);
 
         // Idle -> Holding -> Released -> Idle
-        assert!(sm.grab(0x3333, 10, 2600));
-        assert_eq!(sm.release(2900), Some((0x3333, 10)));
-        assert_eq!(sm.phase(), HostagePhase::Released { ended_ms: 2900 });
-        assert_eq!(sm.tick(3300), HostagePhase::Idle);
+        assert!(sm.grab(0x3333, 10, 3200));
+        assert_eq!(sm.release(3500), Some((0x3333, 10)));
+        assert_eq!(sm.phase(), HostagePhase::Released { ended_ms: 3500 });
+        assert_eq!(sm.tick(3900), HostagePhase::Idle);
 
         // Force reset from Holding
-        assert!(sm.grab(0x4444, 11, 3400));
+        assert!(sm.grab(0x4444, 11, 4000));
         sm.force_reset();
         assert_eq!(sm.phase(), HostagePhase::Idle);
     }
@@ -3436,12 +4430,13 @@ mod tests {
 
     #[test]
     fn toml_keybind_seeding_preserves_user_rebinds() {
-        // Fresh empty file seeds all 3 hotkeys.
+        // Fresh empty file seeds all 4 hotkeys.
         let seeded = seed_missing_keybindings_toml("").expect("should seed fresh file");
         let (cfg, _) = Config::parse(&seeded);
         assert_eq!(cfg.get("keys.grab_hostage"), Some("2"));
         assert_eq!(cfg.get("keys.throw_hostage"), Some("3"));
         assert_eq!(cfg.get("keys.execute_hostage"), Some("4"));
+        assert_eq!(cfg.get("keys.knockout_hostage"), Some("5"));
 
         // Re-running on already seeded file is a no-op.
         assert!(seed_missing_keybindings_toml(&seeded).is_none());
@@ -3454,6 +4449,7 @@ mod tests {
         assert_eq!(cfg2.get("keys.grab_hostage"), Some("Ctrl+G"));
         assert_eq!(cfg2.get("keys.throw_hostage"), Some(DEFAULT_KEY_THROW));
         assert_eq!(cfg2.get("keys.execute_hostage"), Some(DEFAULT_KEY_EXECUTE));
+        assert_eq!(cfg2.get("keys.knockout_hostage"), Some(DEFAULT_KEY_KNOCKOUT));
         assert_eq!(cfg2.get("mod.foo"), Some("bar"));
     }
 
@@ -3689,9 +4685,11 @@ mod tests {
             lb: true,
             face_y: true,
             face_b: true,
+            face_a: true,
             face_x: true,
             dpad_right: true,
             dpad_left: true,
+            dpad_up: true,
             dpad_down: true,
         };
         let none = ControllerInput::default();
@@ -4231,8 +5229,11 @@ mod tests {
         let lb_x = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 7));
         assert!(lb_x.lb && lb_x.face_x && !lb_x.face_b);
 
-        let dpad = ControllerInput::from_pad_device_bits((1 << 13) | (1 << 14) | (1 << 15));
-        assert!(dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb);
+        let lb_a = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 6));
+        assert!(lb_a.lb && lb_a.face_a && !lb_a.face_x);
+
+        let dpad = ControllerInput::from_pad_device_bits((1 << 12) | (1 << 13) | (1 << 14) | (1 << 15));
+        assert!(dpad.dpad_up && dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb);
     }
 
     #[test]
@@ -4376,5 +5377,380 @@ mod tests {
         assert!(sm.can_grab(4_160));
         assert!(sm.grab(same_addr, same_slot, 4_160));
         assert!(sm.is_holding());
+    }
+
+    #[test]
+    fn knockout_and_gun_execute_controller_bindings_and_holding_gating() {
+        let mut poll = ControllerPollState::default();
+        let none = ControllerInput::default();
+
+        // LbFace: L1/LB + Cross/A does nothing when NOT holding, triggers Knockout when holding.
+        let lb_a = ControllerInput {
+            lb: true,
+            face_a: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_a, false, false, 1_000),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 1_050),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, lb_a, true, false, 1_200),
+            Some(ControllerAction::Knockout)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::LbFace, none, false, false, 1_300),
+            None
+        );
+
+        // Dpad: D-Pad Up does nothing when NOT holding, triggers Knockout when holding.
+        let dpad_up = ControllerInput {
+            dpad_up: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, dpad_up, false, false, 1_600),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, none, false, false, 1_650),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::Dpad, dpad_up, true, false, 1_800),
+            Some(ControllerAction::Knockout)
+        );
+    }
+
+    #[test]
+    fn multi_grab_resets_cleanly_after_release_throw_knockout_and_gun_execute() {
+        let mut sm = HostageStateMachine::default();
+
+        // 1. Grab -> Release -> ready
+        assert!(sm.grab(0x1001, 1, 1_000));
+        assert_eq!(sm.release(1_500), Some((0x1001, 1)));
+        assert!(sm.can_grab(1_660));
+
+        // 2. Grab -> Non-Lethal Knockout (unarmed) -> ready
+        assert!(sm.grab(0x1002, 2, 1_700));
+        assert_eq!(sm.start_knockout(false, 2_000), Some((0x1002, 2)));
+        assert!(sm.is_finishing());
+        // Cannot double-trigger Throw, Knockout, or Gun Execute while mid-finisher!
+        assert_eq!(sm.throw(2_050), None);
+        assert_eq!(sm.start_knockout(false, 2_050), None);
+        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), 2_050), None);
+        assert_eq!(
+            sm.complete_finisher(2_260),
+            Some((0x1002, 2, FinisherKind::Knockout { armed_strike: false }))
+        );
+        assert_eq!(sm.phase(), HostagePhase::KnockedOut { ended_ms: 2_260 });
+        assert!(!sm.can_grab(2_350)); // inside cooldown
+        assert!(sm.can_grab(2_420)); // clean reset!
+
+        // 3. Grab -> Armed Gun Execute (unarmed gated first, then armed succeeds) -> ready
+        assert!(sm.grab(0x1003, 3, 2_500));
+        assert_eq!(sm.start_gun_execute(None, 2_600), None);
+        assert!(sm.is_holding()); // stayed cleanly in Holding!
+        assert_eq!(
+            sm.start_gun_execute(Some(0x1B06_D571), 2_700),
+            Some((0x1003, 3, 0x1B06_D571))
+        );
+        assert!(sm.is_finishing());
+        assert_eq!(
+            sm.complete_finisher(2_990),
+            Some((0x1003, 3, FinisherKind::GunExecute { weapon_hash: 0x1B06_D571 }))
+        );
+        assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2_990 });
+        assert!(!sm.can_grab(3_080)); // inside cooldown
+        assert!(sm.can_grab(3_150)); // clean reset!
+
+        // 4. Immediately grab another hostage right after Gun Execute!
+        assert!(sm.grab(0x1004, 4, 3_150));
+        assert!(sm.is_holding());
+        // Unload/release mid-finisher cleans up immediately too.
+        assert_eq!(sm.start_knockout(true, 3_300), Some((0x1004, 4)));
+        assert_eq!(sm.release(3_350), Some((0x1004, 4)));
+        assert_eq!(sm.phase(), HostagePhase::Released { ended_ms: 3_350 });
+        assert!(sm.can_grab(3_510));
+    }
+
+    #[test]
+    fn non_lethal_knockout_damage_always_preserves_min_hp_and_distinct_impulse() {
+        // Full health (200 HP) -> capped at KNOCKOUT_MAX_DAMAGE (55), leaves 145 HP alive.
+        assert_eq!(compute_knockout_damage(200), Some(KNOCKOUT_MAX_DAMAGE));
+        // Standard civilian (100 HP) -> 55 dmg, leaves 45 HP alive.
+        assert_eq!(compute_knockout_damage(100), Some(55));
+        // Already wounded hostage (30 HP) -> clamped to 15 dmg so 15 HP remains!
+        assert_eq!(compute_knockout_damage(30), Some(15));
+        // Badly wounded hostage (16 HP) -> 1 dmg, leaves 15 HP alive!
+        assert_eq!(compute_knockout_damage(16), Some(1));
+        // At or below floor (15 HP / 10 HP / 0 HP) -> 0 damage (None), NEVER kills!
+        assert_eq!(compute_knockout_damage(15), None);
+        assert_eq!(compute_knockout_damage(10), None);
+        assert_eq!(compute_knockout_damage(0), None);
+
+        // Knockout crumple velocity is much lower than Throw and angled sideways-downward.
+        let fwd = Vec3::new(0.0, 1.0, 0.0);
+        let right = Vec3::new(1.0, 0.0, 0.0);
+        let (vel, imp) = compute_knockout_impulse(fwd, right);
+        let horiz_speed = f32_sqrt_approx(vel.x * vel.x + vel.y * vel.y);
+        assert!(approx(horiz_speed, 2.4, 1e-2));
+        assert!(vel.x < -1.0, "must snap left across the head: {vel:?}");
+        assert!(vel.z < 0.0, "must crumple downward rather than launch upward: {vel:?}");
+        assert!(imp.x < -3.0 && imp.z < 0.0);
+    }
+
+    #[test]
+    fn gun_execute_ray_overshoots_through_head_and_impulse_kicks_away() {
+        let hand = Vec3::new(0.10, 0.25, 1.50);
+        let head = Vec3::new(-0.14, 0.35, 1.52);
+        let fwd = Vec3::new(0.0, 1.0, 0.0);
+
+        let (from, to, dir) = compute_gun_execute_ray(hand, head, fwd);
+        let d_from_head = from.distance(head);
+        let d_to_head = to.distance(head);
+        assert!(approx(d_from_head, 0.30, 1e-3), "d_from_head={d_from_head}");
+        assert!(approx(d_to_head, 0.75, 1e-3), "d_to_head={d_to_head}");
+        assert!(approx(from.distance(to), 1.05, 1e-3));
+        // Head lies strictly on the ray between `from` and `to` (ray passes clean through skull!).
+        let seg = to - from;
+        let dot = (head.x - from.x) * dir.x + (head.y - from.y) * dir.y + (head.z - from.z) * dir.z;
+        assert!(approx(dot, 0.30, 1e-3));
+        assert!(seg.x * dir.x + seg.y * dir.y + seg.z * dir.z > 1.0);
+
+        // Degenerate identical hand/head falls back cleanly to player forward direction.
+        let (f2, t2, d2) = compute_gun_execute_ray(head, head, fwd);
+        assert!(approx(d2.y, 1.0, 1e-4));
+        assert!(approx(f2.distance(t2), 1.05, 1e-3));
+
+        // Impulse kicks firmly along `dir` with slight upward snap.
+        let (vel, imp) = compute_gun_execute_impulse(dir);
+        assert!(vel.x * dir.x + vel.y * dir.y > 3.0);
+        assert!(imp.x * dir.x + imp.y * dir.y > 6.0);
+        assert!(vel.z > 0.0 && imp.z > 0.0);
+    }
+
+    #[test]
+    fn device_aware_prompts_show_both_finishers_when_armed_and_hide_gun_when_unarmed() {
+        let keys = KeyNames {
+            grab: String::from("2"),
+            throw: String::from("3"),
+            knockout: String::from("5"),
+            execute: String::from("4"),
+        };
+
+        // Keyboard armed vs unarmed:
+        let kb_armed = format_hold_prompt(
+            ActiveInputDevice::Keyboard,
+            PadGlyphStyle::Xbox,
+            ControllerPreset::LbFace,
+            &keys,
+            true,
+        );
+        assert!(kb_armed.contains("[2] Release"));
+        assert!(kb_armed.contains("[5] Knockout"));
+        assert!(kb_armed.contains("[4] Execute (Gun)"));
+
+        let kb_unarmed = format_hold_prompt(
+            ActiveInputDevice::Keyboard,
+            PadGlyphStyle::Xbox,
+            ControllerPreset::LbFace,
+            &keys,
+            false,
+        );
+        assert!(kb_unarmed.contains("[2] Release"));
+        assert!(kb_unarmed.contains("[5] Knockout"));
+        assert!(!kb_unarmed.contains("Execute (Gun)"));
+
+        // Controller LbFace PlayStation vs Xbox:
+        let ps_armed = format_hold_prompt(
+            ActiveInputDevice::Controller,
+            PadGlyphStyle::PlayStation,
+            ControllerPreset::LbFace,
+            &keys,
+            true,
+        );
+        assert!(ps_armed.contains("(L1+Tri) Release"));
+        assert!(ps_armed.contains("(L1+X) Knockout"));
+        assert!(ps_armed.contains("(L1+Sq) Execute (Gun)"));
+
+        let xb_unarmed = format_hold_prompt(
+            ActiveInputDevice::Controller,
+            PadGlyphStyle::Xbox,
+            ControllerPreset::LbFace,
+            &keys,
+            false,
+        );
+        assert!(xb_unarmed.contains("(LB+Y) Release"));
+        assert!(xb_unarmed.contains("(LB+A) Knockout"));
+        assert!(!xb_unarmed.contains("Execute (Gun)"));
+
+        // Controller D-Pad preset:
+        let dpad_armed = format_hold_prompt(
+            ActiveInputDevice::Controller,
+            PadGlyphStyle::PlayStation,
+            ControllerPreset::Dpad,
+            &keys,
+            true,
+        );
+        assert!(dpad_armed.contains("(D-Up) Knockout"));
+        assert!(dpad_armed.contains("(D-Down) Execute (Gun)"));
+
+        // Equip-gun hint matches active device:
+        let hint_ps = format_equip_gun_hint(
+            ActiveInputDevice::Controller,
+            PadGlyphStyle::PlayStation,
+            ControllerPreset::LbFace,
+            &keys,
+        );
+        assert!(hint_ps.contains("L1+X"));
+        let hint_kb = format_equip_gun_hint(
+            ActiveInputDevice::Keyboard,
+            PadGlyphStyle::PlayStation,
+            ControllerPreset::LbFace,
+            &keys,
+        );
+        assert!(hint_kb.contains("[5]"));
+    }
+
+    #[test]
+    fn weapon_group_firearm_classification_gates_melee_and_thrown() {
+        for gun in [
+            "Pistol",
+            "Revolver",
+            "SMG",
+            "Shotgun",
+            "Rifle",
+            "Sniper",
+            "Machine gun",
+            "Heavy",
+            "Stun gun",
+        ] {
+            assert!(is_weapon_group_firearm(gun), "{gun} should be firearm");
+        }
+        for non_gun in ["Melee", "Thrown", "", "Unarmed"] {
+            assert!(!is_weapon_group_firearm(non_gun), "{non_gun} must not be firearm");
+        }
+    }
+
+    #[test]
+    fn right_arm_finisher_ik_raises_gun_to_head_and_preserves_bone_lengths() {
+        use viper::facial::{quat_identity, TransformV};
+
+        let player_pos = Vec3::new(0.0, 0.0, 10.0);
+        let basis = math::basis(0.0); // North (+Y), right = +X, up = +Z
+        let head_world = Vec3::new(-0.16, 0.34, 10.58);
+
+        let (aim_h, aim_p) = arm_ik::compute_right_arm_finisher_targets(
+            player_pos,
+            basis,
+            Some(head_world),
+            arm_ik::RightArmPose::GunAimAtHead,
+            HOSTAGE_HOLD_OFFSET,
+        );
+        let (recoil_h, _) = arm_ik::compute_right_arm_finisher_targets(
+            player_pos,
+            basis,
+            Some(head_world),
+            arm_ik::RightArmPose::GunRecoil,
+            HOSTAGE_HOLD_OFFSET,
+        );
+        let (wind_h, _) = arm_ik::compute_right_arm_finisher_targets(
+            player_pos,
+            basis,
+            Some(head_world),
+            arm_ik::RightArmPose::KnockoutWindup,
+            HOSTAGE_HOLD_OFFSET,
+        );
+        let (strike_h, _) = arm_ik::compute_right_arm_finisher_targets(
+            player_pos,
+            basis,
+            Some(head_world),
+            arm_ik::RightArmPose::KnockoutStrike,
+            HOSTAGE_HOLD_OFFSET,
+        );
+
+        // Gun recoil lifts higher than aim; knockout sweeps sharply right-to-left across head.
+        assert!(recoil_h[2] > aim_h[2] + 0.05);
+        assert!(wind_h[0] > strike_h[0] + 0.35);
+        assert!(aim_p[0] > 0.30, "right elbow pole must sit out to the right (+X)");
+
+        // Synthetic 6-bone hierarchy: right arm + untouched left arm.
+        const N: usize = 6;
+        let parents: [i16; N] = [-1, 0, 1, 2, 3, 0];
+        let mut locals = [TransformV::IDENTITY; N];
+        locals[0].trans = [0.0, 0.0, 0.42, 0.0];
+        locals[1].trans = [0.18, 0.0, 0.0, 0.0]; // R_UpperArm
+        locals[2].trans = [0.0, 0.0, -0.30, 0.0]; // R_Forearm
+        locals[3].trans = [0.0, 0.0, -0.28, 0.0]; // R_Hand
+        locals[4].trans = [0.0, 0.0, -0.08, 0.0]; // PH_R_Hand / weapon mount
+        locals[5].trans = [-0.18, 0.0, 0.0, 0.0]; // L_UpperArm - untouched
+
+        let mut objs = [TransformV::IDENTITY; N];
+        objs[0] = locals[0];
+        for i in 1..N {
+            objs[i] = TransformV::compose(objs[parents[i] as usize], locals[i]);
+        }
+        let l_arm_before = objs[5];
+
+        let byte_len = SkeletonBufferView::required_buffer_bytes(N, N);
+        let mut raw = alloc::vec![0u8; byte_len];
+        let stride = viper_rt::layout::game::native_mesh::TRANSFORM_V_SIZE;
+        unsafe {
+            for i in 0..N {
+                core::ptr::write_unaligned(raw.as_mut_ptr().add(i * stride) as *mut TransformV, locals[i]);
+                core::ptr::write_unaligned(
+                    raw.as_mut_ptr().add((N + 1 + i) * stride) as *mut TransformV,
+                    objs[i],
+                );
+                let slot_off = (2 * N + 1) * stride + i * 2;
+                core::ptr::write_unaligned(raw.as_mut_ptr().add(slot_off) as *mut i16, i as i16);
+            }
+        }
+
+        let (elbow, hand) = unsafe {
+            arm_ik::apply_arm_ik_to_buffer(
+                raw.as_mut_ptr() as usize,
+                N,
+                N,
+                parents.as_ptr(),
+                N,
+                1,
+                2,
+                3,
+                aim_h,
+                aim_p,
+                1.0,
+                true,
+            )
+        }
+        .expect("right-arm finisher IK should solve cleanly");
+
+        let read_obj = |i: usize| unsafe {
+            core::ptr::read_unaligned(raw.as_ptr().add((N + 1 + i) * stride) as *const TransformV)
+        };
+        let weapon_mount = read_obj(4);
+        let l_arm_after = read_obj(5);
+
+        // Right hand reaches beside the hostage's head; right elbow bends outward (+X > 0.18).
+        assert!(approx(hand[0], aim_h[0], 5e-3));
+        assert!(approx(hand[1], aim_h[1], 5e-3));
+        assert!(approx(hand[2], aim_h[2], 5e-3));
+        assert!(elbow[0] > 0.20, "right elbow must stay outward (+X): {elbow:?}");
+        // Weapon mount / fingers propagate cleanly (~0.08 m from hand).
+        let wdist = f32_sqrt_approx(
+            (weapon_mount.trans[0] - hand[0]) * (weapon_mount.trans[0] - hand[0])
+                + (weapon_mount.trans[1] - hand[1]) * (weapon_mount.trans[1] - hand[1])
+                + (weapon_mount.trans[2] - hand[2]) * (weapon_mount.trans[2] - hand[2]),
+        );
+        assert!(approx(wdist, 0.08, 1e-3));
+        // Left arm untouched by right-arm pass!
+        assert_eq!(l_arm_after.rot, l_arm_before.rot);
+        assert_eq!(l_arm_after.trans, l_arm_before.trans);
+        assert_eq!(l_arm_before.rot, quat_identity());
     }
 }

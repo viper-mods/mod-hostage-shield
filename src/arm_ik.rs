@@ -57,11 +57,16 @@ static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static RIGHT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
 
 static BONE_UPPERARM: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BONE_FOREARM: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BONE_HAND: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+static R_BONE_UPPERARM: AtomicUsize = AtomicUsize::new(usize::MAX);
+static R_BONE_FOREARM: AtomicUsize = AtomicUsize::new(usize::MAX);
+static R_BONE_HAND: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 static HAND_TARGET_BITS: [AtomicU32; 3] = [
     AtomicU32::new(0),
@@ -75,6 +80,18 @@ static ELBOW_POLE_BITS: [AtomicU32; 3] = [
 ];
 static BLEND_BITS: AtomicU32 = AtomicU32::new(0);
 static LAST_UPDATE_MS: AtomicU64 = AtomicU64::new(0);
+
+static R_HAND_TARGET_BITS: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static R_ELBOW_POLE_BITS: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static R_BLEND_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Telemetry counters for diagnostics & headless live verification.
 static APPLIED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -218,6 +235,40 @@ pub fn clamp_targets_to_shoulder(
         elbow_pole[2].clamp(shoulder[2] - 0.28, shoulder[2] + 0.04),
     ];
     (clamped_hand, clamped_pole)
+}
+
+/// Mirrored shoulder-relative anatomical clamp for right-arm finisher poses (raising a firearm to
+/// the hostage's right temple, gun recoil kick, or swinging a pistol-whip / elbow knockout strike).
+pub fn clamp_right_targets_to_shoulder(
+    shoulder: [f32; 3],
+    hand_target: [f32; 3],
+    elbow_pole: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let clamped_hand = [
+        hand_target[0].clamp(shoulder[0] - 0.44, shoulder[0] + 0.28),
+        hand_target[1].clamp(shoulder[1] + 0.10, shoulder[1] + 0.54),
+        hand_target[2].clamp(shoulder[2] - 0.20, shoulder[2] + 0.28),
+    ];
+    let clamped_pole = [
+        elbow_pole[0].clamp(shoulder[0] + 0.16, shoulder[0] + 0.48),
+        elbow_pole[1].clamp(shoulder[1] - 0.04, shoulder[1] + 0.36),
+        elbow_pole[2].clamp(shoulder[2] - 0.28, shoulder[2] + 0.10),
+    ];
+    (clamped_hand, clamped_pole)
+}
+
+/// Right-arm procedural finisher pose (only active during the brief ~260-280ms finisher sequence;
+/// completely dormant during normal hostage holds so aiming/shooting enemies is untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightArmPose {
+    /// Hold firearm up beside the hostage's right temple aimed directly at their head.
+    GunAimAtHead,
+    /// Crisp upward/back gun recoil kick immediately following the live execution shot.
+    GunRecoil,
+    /// Cock right arm wide/high to wind up a pistol-whip or elbow knockout strike.
+    KnockoutWindup,
+    /// Whip right hand/gun sharply across into the hostage's temple for a non-lethal knockout.
+    KnockoutStrike,
 }
 
 /// Solves exact 2-bone analytical IK (law of cosines) for `(shoulder -> elbow -> hand)` while
@@ -403,6 +454,75 @@ pub fn compute_hostage_arm_targets(
     (hand_target, elbow_pole, in_envelope)
 }
 
+/// Computes `(hand_target, elbow_pole)` in player object space for right-arm finisher poses
+/// (`GunAimAtHead`, `GunRecoil`, `KnockoutWindup`, `KnockoutStrike`).
+pub fn compute_right_arm_finisher_targets(
+    player_pos: Vec3,
+    player_basis: [Vec3; 3],
+    hostage_head_world: Option<Vec3>,
+    pose: RightArmPose,
+    fallback_hold_offset: Vec3,
+) -> ([f32; 3], [f32; 3]) {
+    let [right, fwd, up] = player_basis;
+    let to_obj = |w: Vec3| -> [f32; 3] {
+        let d = w - player_pos;
+        [
+            d.x * right.x + d.y * right.y + d.z * right.z,
+            d.x * fwd.x + d.y * fwd.y + d.z * fwd.z,
+            d.x * up.x + d.y * up.y + d.z * up.z,
+        ]
+    };
+
+    let head_obj = hostage_head_world
+        .map(to_obj)
+        .filter(|v| {
+            v3_finite(*v)
+                && (-0.58..=0.35).contains(&v[0])
+                && (0.12..=0.78).contains(&v[1])
+                && (0.25..=0.92).contains(&v[2])
+        })
+        .unwrap_or([fallback_hold_offset.x, fallback_hold_offset.y, 0.58]);
+
+    match pose {
+        RightArmPose::GunAimAtHead => {
+            // Raise right hand & firearm cleanly beside the hostage's right temple.
+            let hand = [
+                (head_obj[0] + 0.14).clamp(-0.18, 0.24),
+                (head_obj[1] - 0.08).clamp(0.16, 0.48),
+                (head_obj[2] - 0.02).clamp(0.38, 0.70),
+            ];
+            let pole = [0.46, 0.12, 0.36];
+            (hand, pole)
+        }
+        RightArmPose::GunRecoil => {
+            // Crisp upward-right pistol kickback right after firing.
+            let hand = [
+                (head_obj[0] + 0.20).clamp(-0.10, 0.32),
+                (head_obj[1] - 0.12).clamp(0.12, 0.44),
+                (head_obj[2] + 0.10).clamp(0.46, 0.76),
+            ];
+            let pole = [0.48, 0.08, 0.42];
+            (hand, pole)
+        }
+        RightArmPose::KnockoutWindup => {
+            // Cock right hand wide to the right-high to telegraph a heavy strike.
+            let hand = [0.36, 0.18, 0.54];
+            let pole = [0.52, 0.04, 0.36];
+            (hand, pole)
+        }
+        RightArmPose::KnockoutStrike => {
+            // Snap right hand / gun-butt across directly into the hostage's temple/head.
+            let hand = [
+                (head_obj[0] - 0.05).clamp(-0.26, 0.18),
+                (head_obj[1] + 0.04).clamp(0.20, 0.54),
+                (head_obj[2] - 0.03).clamp(0.36, 0.68),
+            ];
+            let pole = [0.44, 0.24, 0.40];
+            (hand, pole)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core buffer-level left-arm IK applier (also directly testable on synthetic buffers)
 // ---------------------------------------------------------------------------
@@ -450,10 +570,11 @@ fn object_addr(buf: usize, active: usize, slot: usize) -> usize {
 /// Applies anatomically-clamped, twist-safe analytical 2-bone IK to
 /// `(upper_bone -> forearm_bone -> hand_bone)` directly in a `crSkeleton::m_Buffer` whose
 /// `m_Object` transforms were just computed, then propagates all descendant bones (wrist, roll
-/// bones, fingers, sleeves) using `parents[0..parent_count]`.
+/// bones, fingers, weapon mount, sleeves) using `parents[0..parent_count]`.
 ///
-/// Returns `(elbow_pos, hand_pos)` on success. Zero heap allocations.
-pub unsafe fn apply_left_arm_ik_to_buffer(
+/// `is_right = false` uses left-arm anatomical clamping; `is_right = true` uses mirrored right-arm
+/// clamping for finisher poses. Returns `(elbow_pos, hand_pos)` on success. Zero heap allocations.
+pub unsafe fn apply_arm_ik_to_buffer(
     buf: usize,
     active: usize,
     total: usize,
@@ -465,6 +586,7 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
     hand_target: [f32; 3],
     elbow_pole: [f32; 3],
     blend: f32,
+    is_right: bool,
 ) -> Option<([f32; 3], [f32; 3])> {
     if buf == 0
         || active == 0
@@ -500,8 +622,12 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
     let len_lower = v3_len(v3_sub(cur_hand, cur_elbow));
 
     // Clamp target & elbow pole strictly relative to the live animated shoulder position so
-    // crouching, leaning, or aiming can never bend the left arm backward behind the torso.
-    let (clamped_hand, clamped_pole) = clamp_targets_to_shoulder(shoulder, hand_target, elbow_pole);
+    // crouching, leaning, or aiming can never bend the arm backward behind the torso.
+    let (clamped_hand, clamped_pole) = if is_right {
+        clamp_right_targets_to_shoulder(shoulder, hand_target, elbow_pole)
+    } else {
+        clamp_targets_to_shoulder(shoulder, hand_target, elbow_pole)
+    };
     let sol = solve_two_bone_ik(shoulder, clamped_hand, clamped_pole, len_upper, len_lower)?;
 
     // Reject any degenerate solve that would push the elbow significantly behind the shoulder plane.
@@ -616,6 +742,39 @@ pub unsafe fn apply_left_arm_ik_to_buffer(
     Some((elbow_now, final_hand))
 }
 
+/// Convenience wrapper for left-arm hostage wrap IK tests.
+#[cfg(test)]
+pub unsafe fn apply_left_arm_ik_to_buffer(
+    buf: usize,
+    active: usize,
+    total: usize,
+    parents: *const i16,
+    parent_count: usize,
+    upper_bone: usize,
+    forearm_bone: usize,
+    hand_bone: usize,
+    hand_target: [f32; 3],
+    elbow_pole: [f32; 3],
+    blend: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    unsafe {
+        apply_arm_ik_to_buffer(
+            buf,
+            active,
+            total,
+            parents,
+            parent_count,
+            upper_bone,
+            forearm_bone,
+            hand_bone,
+            hand_target,
+            elbow_pole,
+            blend,
+            false,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Detour on `crSkeleton_UpdateObjects` (runs on AnimJob worker threads)
 // ---------------------------------------------------------------------------
@@ -628,35 +787,14 @@ extern "C" fn skel_update_detour(skel: usize, a2: usize, a3: usize) -> u64 {
     let ret = orig(skel, a2, a3);
 
     // Fast pass-through path (~1 ns when idle or for any other ped).
-    if !ACTIVE.load(Ordering::Acquire) {
+    let left_on = ACTIVE.load(Ordering::Acquire);
+    let right_on = RIGHT_ACTIVE.load(Ordering::Acquire);
+    if !left_on && !right_on {
         return ret;
     }
     if skel == 0 || skel != TARGET_SKEL.load(Ordering::Relaxed) {
         return ret;
     }
-
-    let upper = BONE_UPPERARM.load(Ordering::Relaxed);
-    let forearm = BONE_FOREARM.load(Ordering::Relaxed);
-    let hand = BONE_HAND.load(Ordering::Relaxed);
-    if upper == usize::MAX || forearm == usize::MAX || hand == usize::MAX {
-        return ret;
-    }
-
-    let blend = f32::from_bits(BLEND_BITS.load(Ordering::Relaxed));
-    if !blend.is_finite() || blend <= 0.001 {
-        return ret;
-    }
-
-    let hand_target = [
-        f32::from_bits(HAND_TARGET_BITS[0].load(Ordering::Relaxed)),
-        f32::from_bits(HAND_TARGET_BITS[1].load(Ordering::Relaxed)),
-        f32::from_bits(HAND_TARGET_BITS[2].load(Ordering::Relaxed)),
-    ];
-    let elbow_pole = [
-        f32::from_bits(ELBOW_POLE_BITS[0].load(Ordering::Relaxed)),
-        f32::from_bits(ELBOW_POLE_BITS[1].load(Ordering::Relaxed)),
-        f32::from_bits(ELBOW_POLE_BITS[2].load(Ordering::Relaxed)),
-    ];
 
     // SAFETY: `skel` is the live `crSkeleton*` that `orig` just updated on this worker thread.
     unsafe {
@@ -684,23 +822,85 @@ extern "C" fn skel_update_detour(skel: usize, a2: usize, a3: usize) -> u64 {
             }
         }
 
-        if let Some((elbow, hand_pos)) = apply_left_arm_ik_to_buffer(
-            buf,
-            active,
-            total,
-            parents,
-            parent_count,
-            upper,
-            forearm,
-            hand,
-            hand_target,
-            elbow_pole,
-            blend,
-        ) {
-            APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
-            for i in 0..3 {
-                LAST_ELBOW_OBJ_BITS[i].store(elbow[i].to_bits(), Ordering::Relaxed);
-                LAST_HAND_OBJ_BITS[i].store(hand_pos[i].to_bits(), Ordering::Relaxed);
+        if left_on {
+            let upper = BONE_UPPERARM.load(Ordering::Relaxed);
+            let forearm = BONE_FOREARM.load(Ordering::Relaxed);
+            let hand = BONE_HAND.load(Ordering::Relaxed);
+            let blend = f32::from_bits(BLEND_BITS.load(Ordering::Relaxed));
+            if upper != usize::MAX
+                && forearm != usize::MAX
+                && hand != usize::MAX
+                && blend.is_finite()
+                && blend > 0.001
+            {
+                let hand_target = [
+                    f32::from_bits(HAND_TARGET_BITS[0].load(Ordering::Relaxed)),
+                    f32::from_bits(HAND_TARGET_BITS[1].load(Ordering::Relaxed)),
+                    f32::from_bits(HAND_TARGET_BITS[2].load(Ordering::Relaxed)),
+                ];
+                let elbow_pole = [
+                    f32::from_bits(ELBOW_POLE_BITS[0].load(Ordering::Relaxed)),
+                    f32::from_bits(ELBOW_POLE_BITS[1].load(Ordering::Relaxed)),
+                    f32::from_bits(ELBOW_POLE_BITS[2].load(Ordering::Relaxed)),
+                ];
+                if let Some((elbow, hand_pos)) = apply_arm_ik_to_buffer(
+                    buf,
+                    active,
+                    total,
+                    parents,
+                    parent_count,
+                    upper,
+                    forearm,
+                    hand,
+                    hand_target,
+                    elbow_pole,
+                    blend,
+                    false,
+                ) {
+                    APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
+                    for i in 0..3 {
+                        LAST_ELBOW_OBJ_BITS[i].store(elbow[i].to_bits(), Ordering::Relaxed);
+                        LAST_HAND_OBJ_BITS[i].store(hand_pos[i].to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        if right_on {
+            let upper = R_BONE_UPPERARM.load(Ordering::Relaxed);
+            let forearm = R_BONE_FOREARM.load(Ordering::Relaxed);
+            let hand = R_BONE_HAND.load(Ordering::Relaxed);
+            let blend = f32::from_bits(R_BLEND_BITS.load(Ordering::Relaxed));
+            if upper != usize::MAX
+                && forearm != usize::MAX
+                && hand != usize::MAX
+                && blend.is_finite()
+                && blend > 0.001
+            {
+                let hand_target = [
+                    f32::from_bits(R_HAND_TARGET_BITS[0].load(Ordering::Relaxed)),
+                    f32::from_bits(R_HAND_TARGET_BITS[1].load(Ordering::Relaxed)),
+                    f32::from_bits(R_HAND_TARGET_BITS[2].load(Ordering::Relaxed)),
+                ];
+                let elbow_pole = [
+                    f32::from_bits(R_ELBOW_POLE_BITS[0].load(Ordering::Relaxed)),
+                    f32::from_bits(R_ELBOW_POLE_BITS[1].load(Ordering::Relaxed)),
+                    f32::from_bits(R_ELBOW_POLE_BITS[2].load(Ordering::Relaxed)),
+                ];
+                let _ = apply_arm_ik_to_buffer(
+                    buf,
+                    active,
+                    total,
+                    parents,
+                    parent_count,
+                    upper,
+                    forearm,
+                    hand,
+                    hand_target,
+                    elbow_pole,
+                    blend,
+                    true,
+                );
             }
         }
     }
@@ -759,6 +959,40 @@ pub fn ensure_installed() -> bool {
     }
 }
 
+fn ensure_skeleton_bones(skel: usize) -> bool {
+    if TARGET_SKEL.load(Ordering::Relaxed) == skel {
+        return true;
+    }
+    let upper = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_UPPER_ARM);
+    let forearm = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_FOREARM);
+    let hand = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_HAND);
+    let r_upper = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_UPPER_ARM);
+    let r_forearm = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_FOREARM);
+    let r_hand = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_HAND);
+    match (upper, forearm, hand) {
+        (Some(u), Some(f), Some(h)) if u >= 0 && f >= 0 && h >= 0 => {
+            BONE_UPPERARM.store(u as usize, Ordering::Relaxed);
+            BONE_FOREARM.store(f as usize, Ordering::Relaxed);
+            BONE_HAND.store(h as usize, Ordering::Relaxed);
+            match (r_upper, r_forearm, r_hand) {
+                (Some(ru), Some(rf), Some(rh)) if ru >= 0 && rf >= 0 && rh >= 0 => {
+                    R_BONE_UPPERARM.store(ru as usize, Ordering::Relaxed);
+                    R_BONE_FOREARM.store(rf as usize, Ordering::Relaxed);
+                    R_BONE_HAND.store(rh as usize, Ordering::Relaxed);
+                }
+                _ => {
+                    R_BONE_UPPERARM.store(usize::MAX, Ordering::Relaxed);
+                    R_BONE_FOREARM.store(usize::MAX, Ordering::Relaxed);
+                    R_BONE_HAND.store(usize::MAX, Ordering::Relaxed);
+                }
+            }
+            TARGET_SKEL.store(skel, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Updates the lock-free left-arm wrap target for the active hostage hold.
 pub fn update(
     me: &Ped<'_>,
@@ -772,28 +1006,9 @@ pub fn update(
         return;
     }
     let skel = native_mesh::ped_skeleton(me);
-    if !plausible(skel) {
+    if !plausible(skel) || !ensure_skeleton_bones(skel) {
         ACTIVE.store(false, Ordering::Release);
         return;
-    }
-
-    // Refresh bone indices whenever the skeleton pointer changes (e.g. Jason <-> Lucia switch).
-    if TARGET_SKEL.load(Ordering::Relaxed) != skel {
-        let upper = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_UPPER_ARM);
-        let forearm = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_FOREARM);
-        let hand = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_HAND);
-        match (upper, forearm, hand) {
-            (Some(u), Some(f), Some(h)) if u >= 0 && f >= 0 && h >= 0 => {
-                BONE_UPPERARM.store(u as usize, Ordering::Relaxed);
-                BONE_FOREARM.store(f as usize, Ordering::Relaxed);
-                BONE_HAND.store(h as usize, Ordering::Relaxed);
-                TARGET_SKEL.store(skel, Ordering::Relaxed);
-            }
-            _ => {
-                ACTIVE.store(false, Ordering::Release);
-                return;
-            }
-        }
     }
 
     let (Ok(my_pos), Ok(my_basis)) = (me.position(), me.basis()) else {
@@ -841,11 +1056,62 @@ pub fn update(
     ACTIVE.store(blend > 0.001, Ordering::Release);
 }
 
-/// Immediately disarms the left-arm wrap detour (zero residual pose on release/unload).
-pub fn clear() {
+/// Updates the lock-free right-arm finisher pose (raising gun to temple, recoil, or knockout swing).
+pub fn update_right_arm_finisher(
+    me: &Ped<'_>,
+    hostage_head_world: Option<Vec3>,
+    pose: RightArmPose,
+    blend: f32,
+    fallback_hold_offset: Vec3,
+) {
+    if !ensure_installed() {
+        return;
+    }
+    let skel = native_mesh::ped_skeleton(me);
+    if !plausible(skel) || !ensure_skeleton_bones(skel) {
+        RIGHT_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    let (Ok(my_pos), Ok(my_basis)) = (me.position(), me.basis()) else {
+        return;
+    };
+    let clamped_blend = if blend.is_finite() {
+        blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (hand_target, elbow_pole) = compute_right_arm_finisher_targets(
+        my_pos,
+        my_basis,
+        hostage_head_world,
+        pose,
+        fallback_hold_offset,
+    );
+    for i in 0..3 {
+        R_HAND_TARGET_BITS[i].store(hand_target[i].to_bits(), Ordering::Relaxed);
+        R_ELBOW_POLE_BITS[i].store(elbow_pole[i].to_bits(), Ordering::Relaxed);
+    }
+    R_BLEND_BITS.store(clamped_blend.to_bits(), Ordering::Relaxed);
+    RIGHT_ACTIVE.store(clamped_blend > 0.001, Ordering::Release);
+}
+
+/// Immediately disarms left-arm IK while allowing right-arm finisher follow-through to complete.
+pub fn clear_left() {
     ACTIVE.store(false, Ordering::Release);
     BLEND_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LAST_UPDATE_MS.store(0, Ordering::Relaxed);
+}
+
+/// Immediately disarms right-arm finisher IK.
+pub fn clear_right() {
+    RIGHT_ACTIVE.store(false, Ordering::Release);
+    R_BLEND_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+}
+
+/// Immediately disarms both left-arm and right-arm IK detours (zero residual pose on release/unload).
+pub fn clear() {
+    clear_left();
+    clear_right();
     TARGET_SKEL.store(0, Ordering::Relaxed);
 }
 

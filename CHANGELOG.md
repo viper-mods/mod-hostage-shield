@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.16
+
+- **New: Two Distinct Hostage Finishers — Non-Lethal Knockout (Pistol-Whip / Elbow Strike) & Lethal Gun Execution (Real Headshot)!**
+  - **Diagnosed why old executions looked like fainting**: Previously, `action_execute_hostage` called `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` from the player's hip directly to `SKEL_HEAD` (stopping at the skull boundary without animating or firing the player's gun) and then immediately called `Ped::kill()` (`SET_ENTITY_HEALTH(0)` with no attacker/weapon/impulse) on the exact same frame, causing the hostage to silently slump like they fainted.
+  - **Option 1 — Knockout / Pistol-Whip (Non-Lethal)** (`5` | Controller: `L1/LB + Cross/A` or `D-Pad Up` | Menu row `Knockout Hostage`): Works both armed (pistol-whip) and unarmed (elbow strike). Winds up and snaps a right-arm strike across the hostage's head via frame-synchronized right-arm IK, deals strictly non-lethal player-attributed blunt melee damage (always preserving `>= 15 HP` so they stay alive/unconscious), applies a crisp sideways crumple impulse right at your feet, and stuns them briefly before recovery.
+  - **Option 2 — Execute with Gun (Lethal Headshot)** (`4` | Controller: `L1/LB + Square/X` or `D-Pad Down` | Menu row `Execute with Gun`): Available when holding a firearm (verified via `IS_PED_ARMED(player, 2)`; pressing Execute unarmed notifies you to equip a gun or press Knockout instead). Smoothly raises your gun barrel to the hostage's temple via right-arm IK, fires a real live round directly through your equipped weapon (`Ped::fire_round_at` / `CWeapon::Fire` for authentic muzzle flash, gunfire audio, slide recoil, shell casing, blood splatter, and crime/wanted response) paired with an overshooting point-blank headshot ray (`0.30 m` behind head to `0.75 m` past `SKEL_HEAD`), kicks the hostage away with a sharp directional headshot impulse + gun recoil follow-through, and runs delayed (`90 ms`) attributed lethal confirmation instead of a same-frame silent kill.
+  - **Live Device-Aware Button Prompts**: While holding a hostage, displays live prompts matched to your active input device (Keyboard keys, PlayStation `L1+...` when DualSense/PS prompts are active, Xbox `LB+...`, or `D-Pad`), showing `Release`, `Throw`, `Knockout`, and `Execute (Gun)` automatically when armed with a firearm.
+  - **Clean Multi-Grab Reset**: Keeps `v0.1.15`'s multi-grab fixes 100% intact with a unified finisher state machine and safety watchdog so you can immediately grab another hostage after Release, Throw, Knockout, or Gun Execute.
+
 ## v0.1.15
 
 - **Fixed: unable to re-grab the same NPC or police officer after they took damage, absorbed gunfire, or were thrown.**
