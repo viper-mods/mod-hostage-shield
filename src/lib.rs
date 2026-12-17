@@ -3,7 +3,7 @@
 //! Hold any nearby living human ped as a hostage / human shield anywhere in freeroam
 //! (outside of robberies), with full **Keyboard** and **PS5 (DualSense) / Xbox Controller**
 //! support:
-//! - **Grab / Release Hostage (`grab_hostage`, default `2` | Controller: `L1/LB + Triangle/Y` or `D-Pad Right`)**:
+//! - **Grab / Release Hostage (`grab_hostage`, default `2` | Controller: `L1/LB + Triangle/Y` to grab, `D-Pad Right` to release, or `D-Pad Controls` preset)**:
 //!   - Grabs the closest eligible living human ped on foot within configurable range
 //!     (`2.5m` / `3.5m` / `4.5m`), skipping the player, peds in vehicles, and your partner
 //!     (Jason/Lucia) when `Protect Partner` is enabled.
@@ -11,7 +11,7 @@
 //!     little left), puts them in the player's relationship group while held (no fleeing from the
 //!     player's gun, no fighting back), and gives them a frightened `FacialController` expression.
 //!     The hostage keeps one task while held (no re-attaching or task restarts); nothing is teleported per frame.
-//!   - Pressing `2` (or the controller bind / menu row) again releases them cleanly
+//!   - Pressing `2` (or `D-Pad Right` / menu row) releases them cleanly
 //!     and sends them fleeing in panic (`Ped::flee_from`).
 //! - **Shoot at Enemies While Holding Hostage**:
 //!   - Full native firearm aiming and shooting over the hostage's shoulder (hostage shifts
@@ -19,24 +19,24 @@
 //!   - **Human Shield Damage Absorption** (toggleable, default On): reduces incoming frontal
 //!     bullet damage to the player, transfers a share of incoming hits onto the hostage's
 //!     health, and makes nearby cops/hostiles briefly hesitate.
-//! - **Throw / Shove Hostage (`throw_hostage`, default `3` | Controller: `L1/LB + Circle/B` or `D-Pad Left`)**:
+//! - **Throw / Shove Hostage (`throw_hostage`, default `3` | Controller: single-press `R1/RB` or `D-Pad Left`)**:
 //!   - Releases the hostage and launches them forward along the camera/facing direction with
-//!     a crisp shove velocity impulse + physics force (`Normal` / `Strong` / `Light` presets).
-//! - **Knockout / Pistol-Whip Hostage (Non-Lethal) (`knockout_hostage`, default `5` | Controller: `L1/LB + Cross/A` or `D-Pad Up`)**:
+//!     a crisp shove velocity impulse + physics force (`Normal` / `Strong` / `Light` presets) — zero `L1` weapon-wheel conflict.
+//! - **Knockout / Pistol-Whip Hostage (Non-Lethal) (`knockout_hostage`, default `5` | Controller: `D-Pad Up`)**:
 //!   - Winds up a crisp right-arm pistol-whip (when holding a gun) or elbow strike (when unarmed)
 //!     directly across the hostage's head, knocking them out cold at your feet with non-lethal blunt
 //!     melee damage and a stunned collapse while keeping them alive (`hp >= 15`).
-//! - **Execute with Gun (Lethal Headshot) (`execute_hostage`, default `4` | Controller: `L1/LB + Square/X` or `D-Pad Down`)**:
-//!   - Available when holding a firearm: smoothly raises the gun barrel to the hostage's temple via
+//! - **Execute with Gun (Lethal Headshot) (`execute_hostage`, default `4` | Controller: `D-Pad Down`)**:
+//!   - Available whenever carrying or holding any firearm (in hand or holstered): smoothly raises the gun barrel to the hostage's temple via
 //!     right-arm IK, fires a real live round through the player's equipped weapon (`Ped::fire_round_at`
 //!     + point-blank overshooting headshot bullet via `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`
 //!     with authentic gunfire audio, muzzle flash, blood impact, directional head-snap impulse, and
 //!     crime/wanted attribution), followed by delayed lethal verification and clean multi-grab reset.
 //! - **PS5 DualSense & Xbox Controller Support**:
 //!   - Reads both `viper::pad::read_game_pad` (XInput Xbox + native PS5 DualSense HID via
-//!     `viper_kbm`) and GTA VI native gameplay pad controls (Darner, LARP, DS4Windows, Steam
-//!     Input, raw USB/BT pads), with selectable presets (`L1/LB + Face Buttons`, `D-Pad Controls`,
-//!     or `Off`), edge-triggering + 250ms debounce, and automatic menu-open suppression.
+//!     `viper_kbm`) and GTA VI's `PAD_DEVICES` / native gameplay pad controls (Darner, LARP,
+//!     DS4Windows, Steam Input, raw USB/BT pads), with selectable presets (`Smart Hold (R1/RB + D-Pad)`,
+//!     `D-Pad Controls`, or `Off`), edge-triggering + debounce, and automatic menu-open suppression.
 //! - **Auto-Release & Clean Unload**:
 //!   - Automatically releases if the player enters a vehicle, dies/downed, swims, ragdolls,
 //!     enters a cutscene, or the hostage dies. Restores all overrides cleanly on `on_unload`.
@@ -66,7 +66,7 @@ use viper::pad::{self, PadButton, PadState};
 use viper::query::Force;
 use viper::{
     Chord, DamageType, DeathState, Flow, Game, Key, Mod, Model, Ped, RelationshipGroup, Result,
-    TaskId, TaskKind, Vec3,
+    TaskId, TaskKind, Vec3, Weapon,
 };
 use viper_rt::command::{self as raw, Args, Handle};
 use viper_rt::config::Config;
@@ -88,18 +88,25 @@ const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CTRL_OPEN_WHEEL_MENU: Control = Control::named("INPUT_OPEN_WHEEL_MENU");
 const CTRL_SELECT_WEAPON: Control = Control::named("INPUT_SELECT_WEAPON");
 const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
+const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
 // On foot, pad LB drives this one, and it stays held for the whole LB hold, also once the weapon
 // wheel is up (the wheel controls above drop out 0.1-0.45 s into the hold).
 const CTRL_LB_HELD: Control = Control::named("INPUT_OPEN_VEHICLE_TRUNK_MENU");
 const CTRL_FRONTEND_Y: Control = Control::named("INPUT_FRONTEND_Y");
 const CTRL_FRONTEND_CANCEL: Control = Control::named("INPUT_FRONTEND_CANCEL");
+const CTRL_GAME_MENU_CANCEL: Control = Control::named("INPUT_GAME_MENU_CANCEL");
 const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");
 const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
 const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
 const CTRL_FRONTEND_DOWN: Control = Control::named("INPUT_FRONTEND_DOWN");
 const CTRL_FRONTEND_UP: Control = Control::named("INPUT_FRONTEND_UP");
+const CTRL_CONTEXT_SECONDARY: Control = Control::named("INPUT_CONTEXT_SECONDARY");
+const CTRL_PHONE_UP: Control = Control::named("INPUT_PHONE_UP");
 const CTRL_MELEE_ATTACK_LIGHT: Control = Control::named("INPUT_MELEE_ATTACK_LIGHT");
+const CTRL_MELEE_ATTACK_HEAVY: Control = Control::named("INPUT_MELEE_ATTACK_HEAVY");
+const CTRL_MELEE_ATTACK_ALTERNATE: Control = Control::named("INPUT_MELEE_ATTACK_ALTERNATE");
 const CTRL_MELEE_BLOCK: Control = Control::named("INPUT_MELEE_BLOCK");
+const CTRL_MELEE_GRAPPLE: Control = Control::named("INPUT_MELEE_GRAPPLE");
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
 const CTRL_ACCURATE_AIM: Control = Control::named("INPUT_ACCURATE_AIM");
 const CTRL_DETONATE: Control = Control::named("INPUT_DETONATE");
@@ -137,16 +144,25 @@ const MENU_SOUNDS: u32 = 0xC39B_8368;
 const SOUND_OK: u32 = 0x2290_93E8;
 const SOUND_NO: u32 = 0x9437_2832;
 
-// Verified GTA VI 1.0.2.1 `IS_PED_ARMED` flag for firearms (1 = melee, 2 = guns, 4 = thrown).
+// Verified GTA VI 1.0.2.1 `IS_PED_ARMED` flags (`1 = melee`, `2 = guns`, `4 = thrown`).
+const IS_PED_ARMED_MELEE: u32 = 1;
 const IS_PED_ARMED_GUNS: u32 = 2;
+const IS_PED_ARMED_THROWN: u32 = 4;
+// GTA VI's built-in unarmed hashes (`joaat("WEAPON_UNARMED")` and `viper::weapons::HANDS`).
+const WEAPON_UNARMED_HASH: u32 = 0xA271_9263;
 // GTA VI's real unarmed hands item hash (`viper::weapons::HANDS`, `0x5595_784F`) for blunt melee
 // attribution in `APPLY_DAMAGE_TO_PED` (triggers real melee hit reactions & pain).
 const WEAPON_HANDS_HASH: u32 = 0x5595_784F;
+// How long a recently held firearm stays eligible as a transient-unarmed fallback (e.g. if L1 /
+// weapon-wheel / reload / draw briefly cleared `GET_CURRENT_PED_WEAPON`).
+const LAST_FIREARM_GRACE_MS: u64 = 3_000;
+const INVENTORY_FIREARM_REFRESH_MS: u64 = 1_000;
 // Mods that switch controller prompts to PlayStation glyphs (checked via `Game::mods()`).
 const PS_PROMPTS_MODS: [&str; 2] = ["viper-dualsense-options", "viper-ps-button-prompts"];
 
 // Finisher & throw sequence timing & tuning constants.
 const GUN_EXECUTE_WINDUP_MS: u64 = 140;
+const GUN_EXECUTE_DRAW_WINDUP_MS: u64 = 220;
 const GUN_EXECUTE_MAX_FIRE_RETRIES: u8 = 3;
 const GUN_EXECUTE_VERIFY_DELAY_MS: u64 = 90;
 const GUN_EXECUTE_RECOIL_MS: u64 = 150;
@@ -198,7 +214,8 @@ const COP_HESITATION_PAUSE_MS: u32 = 650;
 const TICK_INTERVAL_MS: u64 = 16;
 const POST_ACTION_COOLDOWN_MS: u64 = 150;
 const CONTROLLER_DEBOUNCE_MS: u64 = 180;
-const CHORD_SUPPRESS_TAIL_MS: u64 = 200;
+const CHORD_SUPPRESS_TAIL_MS: u64 = 350;
+const HOLD_ACTION_SUPPRESS_TAIL_MS: u64 = 260;
 // A running/crouching police officer drifting beyond this distance (m) from the player's hold
 // slot is immediately re-snapped & re-locked without counting as a full break-free tug.
 const HOLD_SNAP_DRIFT_M: f32 = 0.85;
@@ -344,9 +361,16 @@ impl ThrowPower {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControllerPreset {
-    /// Hold L1/LB + Triangle/Y (Grab/Release), Circle/B (Throw), Square/X (Execute).
-    LbFace,
-    /// D-Pad Right (Grab/Release), D-Pad Left (Throw), D-Pad Down (Execute).
+    /// Zero-conflict Smart Hold (Default):
+    /// - Grab (on foot): `L1/LB + Tri/Y`
+    /// - Hold actions (all single-press, zero `L1` weapon-wheel conflict):
+    ///   - Throw: `R1/RB`
+    ///   - Release: `D-Pad Right`
+    ///   - Knockout: `D-Pad Up`
+    ///   - Execute (Gun): `D-Pad Down`
+    SmartHold,
+    /// Full D-Pad Controls: D-Pad Right (Grab/Release), D-Pad Left (Throw), D-Pad Up (Knockout),
+    /// D-Pad Down (Execute).
     Dpad,
     /// Controller shortcuts disabled (keyboard / menu only).
     Off,
@@ -357,13 +381,13 @@ impl ControllerPreset {
         match v {
             1 => Self::Dpad,
             2 => Self::Off,
-            _ => Self::LbFace,
+            _ => Self::SmartHold,
         }
     }
 
     fn to_u64(self) -> u64 {
         match self {
-            Self::LbFace => 0,
+            Self::SmartHold => 0,
             Self::Dpad => 1,
             Self::Off => 2,
         }
@@ -371,15 +395,15 @@ impl ControllerPreset {
 
     fn cycle(self) -> Self {
         match self {
-            Self::LbFace => Self::Dpad,
+            Self::SmartHold => Self::Dpad,
             Self::Dpad => Self::Off,
-            Self::Off => Self::LbFace,
+            Self::Off => Self::SmartHold,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::LbFace => "L1/LB + Face Buttons",
+            Self::SmartHold => "Smart Hold (R1/RB + D-Pad)",
             Self::Dpad => "D-Pad Controls",
             Self::Off => "Off",
         }
@@ -387,15 +411,22 @@ impl ControllerPreset {
 
     fn grab_hint(self) -> Option<&'static str> {
         match self {
-            Self::LbFace => Some("L1/LB + Tri/Y"),
+            Self::SmartHold => Some("L1/LB + Tri/Y"),
             Self::Dpad => Some("D-Pad Right"),
+            Self::Off => None,
+        }
+    }
+
+    fn release_hint(self) -> Option<&'static str> {
+        match self {
+            Self::SmartHold | Self::Dpad => Some("D-Pad Right"),
             Self::Off => None,
         }
     }
 
     fn throw_hint(self) -> Option<&'static str> {
         match self {
-            Self::LbFace => Some("L1/LB + O/B"),
+            Self::SmartHold => Some("R1/RB"),
             Self::Dpad => Some("D-Pad Left"),
             Self::Off => None,
         }
@@ -403,16 +434,14 @@ impl ControllerPreset {
 
     fn knockout_hint(self) -> Option<&'static str> {
         match self {
-            Self::LbFace => Some("L1/LB + X/A"),
-            Self::Dpad => Some("D-Pad Up"),
+            Self::SmartHold | Self::Dpad => Some("D-Pad Up"),
             Self::Off => None,
         }
     }
 
     fn execute_hint(self) -> Option<&'static str> {
         match self {
-            Self::LbFace => Some("L1/LB + Sq/X"),
-            Self::Dpad => Some("D-Pad Down"),
+            Self::SmartHold | Self::Dpad => Some("D-Pad Down"),
             Self::Off => None,
         }
     }
@@ -434,7 +463,7 @@ enum PadGlyphStyle {
 
 /// Formats the live context button prompt line shown while holding a hostage, matched to the
 /// player's active input device, glyph style, controller preset, rebound keys, and whether a
-/// firearm is currently equipped (`Execute (Gun)` only appears when armed with a gun).
+/// firearm is available (`Execute (Gun)` appears whenever holding or carrying a gun).
 fn format_hold_prompt(
     device: ActiveInputDevice,
     glyph_style: PadGlyphStyle,
@@ -457,18 +486,18 @@ fn format_hold_prompt(
         }
     } else {
         match (preset, glyph_style) {
-            (ControllerPreset::LbFace, PadGlyphStyle::PlayStation) => {
+            (ControllerPreset::SmartHold, PadGlyphStyle::PlayStation) => {
                 if has_firearm {
-                    String::from("(L1+Tri) Release   (L1+O) Throw   (L1+X) Knockout   (L1+Sq) Execute (Gun)")
+                    String::from("(D-Right) Release   (R1) Throw   (D-Up) Knockout   (D-Down) Execute (Gun)")
                 } else {
-                    String::from("(L1+Tri) Release   (L1+O) Throw   (L1+X) Knockout")
+                    String::from("(D-Right) Release   (R1) Throw   (D-Up) Knockout")
                 }
             }
-            (ControllerPreset::LbFace, PadGlyphStyle::Xbox) => {
+            (ControllerPreset::SmartHold, PadGlyphStyle::Xbox) => {
                 if has_firearm {
-                    String::from("(LB+Y) Release   (LB+B) Throw   (LB+A) Knockout   (LB+X) Execute (Gun)")
+                    String::from("(D-Right) Release   (RB) Throw   (D-Up) Knockout   (D-Down) Execute (Gun)")
                 } else {
-                    String::from("(LB+Y) Release   (LB+B) Throw   (LB+A) Knockout")
+                    String::from("(D-Right) Release   (RB) Throw   (D-Up) Knockout")
                 }
             }
             (ControllerPreset::Dpad, _) => {
@@ -497,16 +526,14 @@ fn format_hold_prompt(
 
 fn format_equip_gun_hint(
     device: ActiveInputDevice,
-    glyph_style: PadGlyphStyle,
+    _glyph_style: PadGlyphStyle,
     preset: ControllerPreset,
     keys: &KeyNames,
 ) -> String {
     let ko_bind = if device == ActiveInputDevice::Controller && preset != ControllerPreset::Off {
-        match (preset, glyph_style) {
-            (ControllerPreset::LbFace, PadGlyphStyle::PlayStation) => String::from("L1+X"),
-            (ControllerPreset::LbFace, PadGlyphStyle::Xbox) => String::from("LB+A"),
-            (ControllerPreset::Dpad, _) => String::from("D-Pad Up"),
-            (ControllerPreset::Off, _) => format!("[{}]", keys.knockout),
+        match preset {
+            ControllerPreset::SmartHold | ControllerPreset::Dpad => String::from("D-Pad Up"),
+            ControllerPreset::Off => format!("[{}]", keys.knockout),
         }
     } else {
         format!("[{}]", keys.knockout)
@@ -514,10 +541,11 @@ fn format_equip_gun_hint(
     format!("Equip a gun to execute (press {ko_bind} to knock out).")
 }
 
-/// Logical controller buttons merged from `viper::pad::read_game_pad` and GTA VI native controls.
+/// Logical controller buttons merged from `viper::pad::read_game_pad` and GTA VI `PAD_DEVICES`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControllerInput {
     lb: bool,
+    rb: bool,
     face_y: bool,
     face_b: bool,
     face_a: bool,
@@ -526,12 +554,15 @@ struct ControllerInput {
     dpad_left: bool,
     dpad_up: bool,
     dpad_down: bool,
+    back: bool,
+    start: bool,
 }
 
 impl ControllerInput {
     fn from_pad(pad: &PadState) -> Self {
         Self {
             lb: pad.is_button_down(PadButton::Lb),
+            rb: pad.is_button_down(PadButton::Rb),
             face_y: pad.is_button_down(PadButton::Y),
             face_b: pad.is_button_down(PadButton::B),
             face_a: pad.is_button_down(PadButton::A),
@@ -540,6 +571,8 @@ impl ControllerInput {
             dpad_left: pad.is_button_down(PadButton::Left),
             dpad_up: pad.is_button_down(PadButton::Up),
             dpad_down: pad.is_button_down(PadButton::Down),
+            back: pad.is_button_down(PadButton::Back),
+            start: pad.is_button_down(PadButton::Start),
         }
     }
 
@@ -548,10 +581,13 @@ impl ControllerInput {
     fn from_pad_device_bits(bits: u32) -> Self {
         Self {
             lb: (bits & (1 << 2)) != 0,
+            rb: (bits & (1 << 3)) != 0,
             face_y: (bits & (1 << 4)) != 0,
             face_b: (bits & (1 << 5)) != 0,
             face_a: (bits & (1 << 6)) != 0,
             face_x: (bits & (1 << 7)) != 0,
+            back: (bits & (1 << 8)) != 0,
+            start: (bits & (1 << 11)) != 0,
             dpad_up: (bits & (1 << 12)) != 0,
             dpad_right: (bits & (1 << 13)) != 0,
             dpad_down: (bits & (1 << 14)) != 0,
@@ -562,6 +598,7 @@ impl ControllerInput {
     fn merge(self, other: Self) -> Self {
         Self {
             lb: self.lb || other.lb,
+            rb: self.rb || other.rb,
             face_y: self.face_y || other.face_y,
             face_b: self.face_b || other.face_b,
             face_a: self.face_a || other.face_a,
@@ -570,11 +607,14 @@ impl ControllerInput {
             dpad_left: self.dpad_left || other.dpad_left,
             dpad_up: self.dpad_up || other.dpad_up,
             dpad_down: self.dpad_down || other.dpad_down,
+            back: self.back || other.back,
+            start: self.start || other.start,
         }
     }
 
     fn any_pressed(self) -> bool {
         self.lb
+            || self.rb
             || self.face_y
             || self.face_b
             || self.face_a
@@ -583,6 +623,8 @@ impl ControllerInput {
             || self.dpad_left
             || self.dpad_up
             || self.dpad_down
+            || self.back
+            || self.start
     }
 }
 
@@ -614,6 +656,12 @@ impl ControllerPollState {
         menu_blocking: bool,
         now_ms: u64,
     ) -> Option<ControllerAction> {
+        // Ignore single-press hold shortcuts while `View/Create` (`back`), `Options/Menu`
+        // (`start`), or `L1/LB` (weapon wheel) is held so VIper's `Create + D-Pad Down` mod menu
+        // chord and weapon-wheel navigation never collide with hostage actions.
+        let system_chord = input.back || input.start;
+        let clean_single = !input.lb && !system_chord;
+
         let (raw_grab, raw_throw, raw_ko, raw_exec) = match preset {
             ControllerPreset::Off => {
                 self.prev_grab = false;
@@ -622,17 +670,21 @@ impl ControllerPollState {
                 self.prev_execute = false;
                 return None;
             }
-            ControllerPreset::LbFace => (
-                input.lb && input.face_y,
-                is_holding && input.lb && input.face_b,
-                is_holding && input.lb && input.face_a,
-                is_holding && input.lb && input.face_x,
+            ControllerPreset::SmartHold => (
+                if is_holding {
+                    clean_single && input.dpad_right
+                } else {
+                    !system_chord && input.lb && input.face_y
+                },
+                is_holding && clean_single && input.rb,
+                is_holding && clean_single && input.dpad_up,
+                is_holding && clean_single && input.dpad_down,
             ),
             ControllerPreset::Dpad => (
-                input.dpad_right,
-                is_holding && input.dpad_left,
-                is_holding && input.dpad_up,
-                is_holding && input.dpad_down,
+                clean_single && input.dpad_right,
+                is_holding && clean_single && input.dpad_left,
+                is_holding && clean_single && input.dpad_up,
+                is_holding && clean_single && input.dpad_down,
             ),
         };
 
@@ -891,7 +943,7 @@ impl Default for HostageConfig {
             escape_difficulty: EscapeDifficulty::Hard,
             grab_range_idx: DEFAULT_GRAB_RANGE_IDX,
             throw_power: ThrowPower::Normal,
-            controller_preset: ControllerPreset::LbFace,
+            controller_preset: ControllerPreset::SmartHold,
         }
     }
 }
@@ -1052,21 +1104,276 @@ fn f32_sqrt_approx(x: f32) -> f32 {
     g
 }
 
-/// Returns `true` if a VIper weapon catalog group name represents a firearm (gun) eligible for
-/// lethal Gun Execution, vs melee / thrown / empty hands.
+/// Weapon category derived from GTA VI's live weapon catalog (`g.weapons()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WeaponCategory {
+    /// Confirmed firearm with sidearm-first draw priority (lower = preferred when drawing from holster).
+    Firearm { priority: u8 },
+    /// Explicitly melee (knife, bat, crowbar, nightstick, etc.).
+    Melee,
+    /// Explicitly thrown (grenade, molotov, sticky bomb, etc.).
+    Thrown,
+    /// Empty hands / unarmed.
+    Unarmed,
+    /// Unnamed weapon group (e.g. GTA VI `0xDC8F_B3E9` / `0xDCE4_BB7D`) or unlisted weapon hash.
+    #[default]
+    Unknown,
+}
+
+/// Classifies a VIper weapon catalog group name into a [`WeaponCategory`].
+fn classify_weapon_group(group: &str) -> WeaponCategory {
+    let trimmed = group.trim();
+    if trimmed.eq_ignore_ascii_case("Pistol") {
+        WeaponCategory::Firearm { priority: 1 }
+    } else if trimmed.eq_ignore_ascii_case("Revolver") {
+        WeaponCategory::Firearm { priority: 2 }
+    } else if trimmed.eq_ignore_ascii_case("SMG") {
+        WeaponCategory::Firearm { priority: 3 }
+    } else if trimmed.eq_ignore_ascii_case("Shotgun") {
+        WeaponCategory::Firearm { priority: 4 }
+    } else if trimmed.eq_ignore_ascii_case("Rifle") {
+        WeaponCategory::Firearm { priority: 5 }
+    } else if trimmed.eq_ignore_ascii_case("Sniper") {
+        WeaponCategory::Firearm { priority: 6 }
+    } else if trimmed.eq_ignore_ascii_case("Machine gun") {
+        WeaponCategory::Firearm { priority: 7 }
+    } else if trimmed.eq_ignore_ascii_case("Heavy") {
+        WeaponCategory::Firearm { priority: 8 }
+    } else if trimmed.eq_ignore_ascii_case("Stun gun") {
+        WeaponCategory::Firearm { priority: 9 }
+    } else if trimmed.eq_ignore_ascii_case("Melee") {
+        WeaponCategory::Melee
+    } else if trimmed.eq_ignore_ascii_case("Thrown") {
+        WeaponCategory::Thrown
+    } else if trimmed.eq_ignore_ascii_case("Unarmed") {
+        WeaponCategory::Unarmed
+    } else {
+        WeaponCategory::Unknown
+    }
+}
+
+/// Returns `true` if a VIper weapon catalog group name is explicitly a firearm group.
+#[cfg(test)]
 fn is_weapon_group_firearm(group: &str) -> bool {
-    matches!(
-        group,
-        "Pistol"
-            | "Revolver"
-            | "SMG"
-            | "Shotgun"
-            | "Rifle"
-            | "Sniper"
-            | "Machine gun"
-            | "Heavy"
-            | "Stun gun"
-    )
+    matches!(classify_weapon_group(group), WeaponCategory::Firearm { .. })
+}
+
+/// Returns `true` when `hash` represents empty hands / unarmed (`0`, `WEAPON_UNARMED`, `HANDS`).
+fn is_unarmed_hash(hash: u32) -> bool {
+    hash == 0 || hash == WEAPON_UNARMED_HASH || hash == WEAPON_HANDS_HASH
+}
+
+/// Known GTA V / GTA VI melee and thrown weapon hashes rejected even if absent from `g.weapons()`.
+/// Never uses a narrow firearm allowlist — any unknown non-zero weapon hash NOT in this denylist
+/// (and not flagged melee/thrown by `IS_PED_ARMED` or the weapon catalog) is treated as a firearm.
+const KNOWN_NON_FIREARM_HASHES: &[u32] = &[
+    // Melee
+    0x99B5_07EA, // WEAPON_KNIFE
+    0x678B_81B1, // WEAPON_NIGHTSTICK
+    0x4E87_5F73, // WEAPON_HAMMER
+    0x958A_4A8F, // WEAPON_BAT
+    0x84BD_7BFD, // WEAPON_CROWBAR
+    0x440E_4788, // WEAPON_GOLFCLUB
+    0xD8DF_3C3C, // WEAPON_KNUCKLE
+    0xDD5D_F8D9, // WEAPON_MACHETE
+    0xDFE3_7640, // WEAPON_SWITCHBLADE
+    0x1904_4EE0, // WEAPON_WRENCH
+    0xCD27_4149, // WEAPON_BATTLEAXE
+    0x9411_7305, // WEAPON_POOLCUE
+    0x8BB0_5FD7, // WEAPON_FLASHLIGHT
+    0xF9E6_AA4B, // WEAPON_BOTTLE
+    0x92A2_7487, // WEAPON_DAGGER
+    0xF9DC_BF2D, // WEAPON_HATCHET
+    0x3813_FC08, // WEAPON_STONE_HATCHET
+    // Thrown / non-ballistic
+    0x93E2_20BD, // WEAPON_GRENADE
+    0x24B1_7070, // WEAPON_MOLOTOV
+    0x2C37_31D9, // WEAPON_STICKYBOMB
+    0xFDBC_8A50, // WEAPON_SMOKEGRENADE
+    0xA097_3D5E, // WEAPON_BZGAS
+    0x497F_ACC3, // WEAPON_FLARE
+    0xAB56_4B93, // WEAPON_PROXMINE
+    0x787F_0BB0, // WEAPON_SNOWBALL (variant)
+    0x0787_F0BB, // WEAPON_SNOWBALL
+    0xBA45_E8B8, // WEAPON_PIPEBOMB
+    0x23C9_F95C, // WEAPON_BALL
+    0x34A6_7B97, // WEAPON_PETROLCAN
+    0x060E_C506, // WEAPON_FIREEXTINGUISHER
+    0xFBAB_5776, // GADGET_PARACHUTE
+];
+
+fn is_known_melee_or_thrown_hash(hash: u32) -> bool {
+    KNOWN_NON_FIREARM_HASHES.contains(&hash)
+}
+
+/// Pure, testable snapshot of the player's weapon state used to resolve whether they can fire a
+/// lethal Gun Execution (including unknown GTA VI firearms, transient `L1`/draw unarmed flickers,
+/// and holstered firearms in inventory).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FirearmProbe {
+    /// Raw weapon hash returned by `GET_CURRENT_PED_WEAPON(ped, &out, 0, false)` (0 if none).
+    raw_weapon_hash: u32,
+    /// Direct right-hand slot hash from `EQUIP_SLOTS_GET_WEAPON_HASH(slots, 0)` (0 if none).
+    equip_slot0_hash: u32,
+    /// Bitmask of `IS_PED_ARMED`: bit 0 = melee (1), bit 1 = guns (2), bit 2 = thrown (4).
+    armed_bits: u32,
+    /// Catalog category for the live held weapon hash (if present in `g.weapons()`).
+    held_category: WeaponCategory,
+    /// Most recently confirmed held firearm `(hash, seen_ms)` tracked before/during the hold.
+    last_held_firearm: Option<(u32, u64)>,
+    /// Whether `last_held_firearm` is still carried in the player's inventory.
+    last_held_still_in_inventory: bool,
+    /// Best holstered firearm carried in the player's inventory (sidearms preferred).
+    best_inventory_firearm: Option<u32>,
+    /// Current game clock timestamp (ms).
+    now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirearmSource {
+    /// Confirmed firearm currently in hand (`IS_PED_ARMED(2)` or catalog firearm group).
+    HeldFirearm,
+    /// Non-zero GTA VI weapon hash in hand not in any melee/thrown/unarmed denylist.
+    UnknownHeldFirearm,
+    /// Transient empty-hand fallback to the recently held firearm (e.g. L1 / draw / reload).
+    RecentHeldFirearm,
+    /// Holstered firearm carried in the player's inventory (will be drawn for execution).
+    HolsteredInventory,
+    /// Player is actively holding a melee or thrown weapon (never treated as a firearm).
+    RejectedMeleeOrThrown,
+    /// Empty hands with no recent or carried firearm.
+    NoFirearm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FirearmResolution {
+    hash: Option<u32>,
+    source: FirearmSource,
+    /// `true` when the resolved gun was not actively in hand and should be drawn via `select_weapon`.
+    needs_draw: bool,
+}
+
+/// Picks the best non-unarmed live hash from `GET_CURRENT_PED_WEAPON` and `EQUIP_SLOTS_GET_WEAPON_HASH`.
+fn live_held_weapon_hash(raw_weapon_hash: u32, equip_slot0_hash: u32) -> u32 {
+    if !is_unarmed_hash(raw_weapon_hash) {
+        raw_weapon_hash
+    } else if !is_unarmed_hash(equip_slot0_hash) {
+        equip_slot0_hash
+    } else {
+        0
+    }
+}
+
+/// 4-tier firearm resolver:
+/// 1. Live held firearm (`GET_CURRENT_PED_WEAPON` or `EQUIP_SLOTS` slot 0) confirmed by catalog or `IS_PED_ARMED(2)`.
+/// 2. Unknown GTA VI weapon hash in hand (rejects ONLY known unarmed/melee/thrown — never a narrow gun allowlist!).
+/// 3. Recently held firearm fallback (`last_held_firearm` within `LAST_FIREARM_GRACE_MS` or still in inventory)
+///    when `L1` / weapon-wheel / reload / draw transiently reported `HANDS` / `0`.
+/// 4. Holstered firearm carried in the player's inventory (`best_inventory_firearm`), flagging `needs_draw = true`.
+fn resolve_firearm(p: FirearmProbe) -> FirearmResolution {
+    let held_hash = live_held_weapon_hash(p.raw_weapon_hash, p.equip_slot0_hash);
+    let armed_melee = (p.armed_bits & IS_PED_ARMED_MELEE) != 0;
+    let armed_gun = (p.armed_bits & IS_PED_ARMED_GUNS) != 0;
+    let armed_thrown = (p.armed_bits & IS_PED_ARMED_THROWN) != 0;
+
+    if held_hash != 0 {
+        if is_known_melee_or_thrown_hash(held_hash) && !armed_gun {
+            return FirearmResolution {
+                hash: None,
+                source: FirearmSource::RejectedMeleeOrThrown,
+                needs_draw: false,
+            };
+        }
+        match p.held_category {
+            WeaponCategory::Firearm { .. } => {
+                return FirearmResolution {
+                    hash: Some(held_hash),
+                    source: FirearmSource::HeldFirearm,
+                    needs_draw: false,
+                };
+            }
+            WeaponCategory::Melee | WeaponCategory::Thrown => {
+                if armed_gun {
+                    return FirearmResolution {
+                        hash: Some(held_hash),
+                        source: FirearmSource::HeldFirearm,
+                        needs_draw: false,
+                    };
+                }
+                return FirearmResolution {
+                    hash: None,
+                    source: FirearmSource::RejectedMeleeOrThrown,
+                    needs_draw: false,
+                };
+            }
+            WeaponCategory::Unarmed => {
+                // Fall through to transient-unarmed & holstered-inventory checks.
+            }
+            WeaponCategory::Unknown => {
+                if armed_gun {
+                    return FirearmResolution {
+                        hash: Some(held_hash),
+                        source: FirearmSource::HeldFirearm,
+                        needs_draw: false,
+                    };
+                }
+                if armed_melee || armed_thrown {
+                    return FirearmResolution {
+                        hash: None,
+                        source: FirearmSource::RejectedMeleeOrThrown,
+                        needs_draw: false,
+                    };
+                }
+                // Unknown GTA VI firearm hash (e.g. unnamed wheel group `0xDC8F_B3E9`, mission or
+                // cop-dropped firearm): never falsely reject as "no gun"!
+                return FirearmResolution {
+                    hash: Some(held_hash),
+                    source: FirearmSource::UnknownHeldFirearm,
+                    needs_draw: false,
+                };
+            }
+        }
+    }
+
+    // Hands report empty (`0`, `WEAPON_UNARMED`, or `WEAPON_HANDS`):
+    // If engine explicitly reports melee or thrown (without gun), respect that it's non-firearm.
+    if (armed_melee || armed_thrown) && !armed_gun {
+        return FirearmResolution {
+            hash: None,
+            source: FirearmSource::RejectedMeleeOrThrown,
+            needs_draw: false,
+        };
+    }
+
+    // Tier 3: Recently held firearm (handles transient unarmed during L1 / wheel / reload / draw).
+    if let Some((last_hash, seen_ms)) = p.last_held_firearm {
+        let valid_hash = !is_unarmed_hash(last_hash) && !is_known_melee_or_thrown_hash(last_hash);
+        let within_grace = p.now_ms.saturating_sub(seen_ms) <= LAST_FIREARM_GRACE_MS;
+        if valid_hash && (within_grace || p.last_held_still_in_inventory) {
+            return FirearmResolution {
+                hash: Some(last_hash),
+                source: FirearmSource::RecentHeldFirearm,
+                needs_draw: true,
+            };
+        }
+    }
+
+    // Tier 4: Holstered firearm carried in inventory.
+    if let Some(inv_hash) = p.best_inventory_firearm {
+        if !is_unarmed_hash(inv_hash) && !is_known_melee_or_thrown_hash(inv_hash) {
+            return FirearmResolution {
+                hash: Some(inv_hash),
+                source: FirearmSource::HolsteredInventory,
+                needs_draw: true,
+            };
+        }
+    }
+
+    FirearmResolution {
+        hash: None,
+        source: FirearmSource::NoFirearm,
+        needs_draw: false,
+    }
 }
 
 /// Computes `(muzzle_from, through_head, shot_dir)` for a point-blank gun execution headshot.
@@ -1214,8 +1521,8 @@ enum FinisherKind {
     Throw { power: ThrowPower },
     /// Non-lethal pistol-whip (`armed_strike = true`) or elbow strike (`armed_strike = false`).
     Knockout { armed_strike: bool },
-    /// Lethal point-blank headshot fired with the player's equipped firearm (`weapon_hash`).
-    GunExecute { weapon_hash: u32 },
+    /// Lethal point-blank headshot fired with the player's equipped/holstered firearm.
+    GunExecute { weapon_hash: u32, needs_draw: bool },
 }
 
 /// Hostage lifecycle state machine
@@ -1418,6 +1725,7 @@ impl HostageStateMachine {
     fn start_gun_execute(
         &mut self,
         firearm_hash: Option<u32>,
+        needs_draw: bool,
         now_ms: u64,
     ) -> Option<(usize, u32, u32)> {
         let weapon_hash = firearm_hash?;
@@ -1430,7 +1738,10 @@ impl HostageStateMachine {
                 self.phase = HostagePhase::Finishing {
                     hostage_addr,
                     hostage_slot,
-                    kind: FinisherKind::GunExecute { weapon_hash },
+                    kind: FinisherKind::GunExecute {
+                        weapon_hash,
+                        needs_draw,
+                    },
                     started_ms: now_ms,
                     impact_done: false,
                     impact_ms: 0,
@@ -1725,13 +2036,14 @@ const PAD_DEVICE_CONNECTED: usize = 0x28;
 const PAD_DEVICE_BUTTONS: usize = 0x4A8;
 
 /// Reads live physical pad buttons directly from GTA VI's `PAD_DEVICES` array (vtable-verified
-/// and region-checked). Works on DualSense/Xbox across every runtime even while `CControl`
-/// actions are suppressed or the weapon wheel is active.
+/// and region-checked). Returns `(input, any_connected)`. Works on DualSense/Xbox across every
+/// runtime even while `CControl` actions are suppressed or the weapon wheel is active.
 #[cfg(not(test))]
-fn read_game_pad_devices_input() -> ControllerInput {
+fn read_game_pad_devices_input() -> (ControllerInput, bool) {
     let vtable = game_addr(PAD_DEVICE_VTABLE_RVA);
     let base = game_addr(PAD_DEVICES_RVA);
     let mut bits = 0u32;
+    let mut connected = false;
     for i in 0..PAD_DEVICE_COUNT {
         let Some(dev) = base.checked_add(i * PAD_DEVICE_STRIDE) else {
             break;
@@ -1757,15 +2069,16 @@ fn read_game_pad_devices_input() -> ControllerInput {
             if core::ptr::read_volatile((dev + PAD_DEVICE_CONNECTED) as *const u8) != 1 {
                 continue;
             }
+            connected = true;
             bits |= core::ptr::read_volatile((dev + PAD_DEVICE_BUTTONS) as *const u32);
         }
     }
-    ControllerInput::from_pad_device_bits(bits)
+    (ControllerInput::from_pad_device_bits(bits), connected)
 }
 
 #[cfg(test)]
-fn read_game_pad_devices_input() -> ControllerInput {
-    ControllerInput::default()
+fn read_game_pad_devices_input() -> (ControllerInput, bool) {
+    (ControllerInput::default(), false)
 }
 
 struct Natives {
@@ -1966,32 +2279,208 @@ impl Natives {
     }
 }
 
-/// Returns `true` when `ped` is actively holding a firearm (gun) per GTA VI's verified
-/// `IS_PED_ARMED(handle, 2)` check (`1 = melee`, `2 = guns`, `4 = thrown`).
-fn is_ped_armed_with_gun(ped: &Ped<'_>) -> bool {
+/// Reads the raw weapon hash from GTA VI's `GET_CURRENT_PED_WEAPON(handle, &out, 0, false)`
+/// directly WITHOUT gating on `IS_PED_ARMED` (so transiently lowered / mid-draw / unknown-group
+/// firearms still report their real hash).
+fn read_raw_current_weapon_hash(ped: &Ped<'_>) -> u32 {
     let Ok(h) = ped.handle() else {
-        return false;
+        return 0;
     };
+    let mut out = 0u32;
     let mut a = Args::new();
-    a.handle(h).u32(IS_PED_ARMED_GUNS);
-    // SAFETY: verified GTA VI 1.0.2.1 `IS_PED_ARMED` `(Handle, u32) -> bool`.
-    unsafe { raw::call(&viper_rt::layout::game::IS_PED_ARMED, &a, 1) }.bool()
+    a.handle(h).ptr(&mut out).i32(0).bool(false);
+    // SAFETY: verified GTA VI 1.0.2.1 `GET_CURRENT_PED_WEAPON` `(Handle, u32*, i32, bool) -> bool`.
+    let ok = unsafe { raw::call(&viper_rt::layout::game::GET_CURRENT_PED_WEAPON, &a, 1) }.bool();
+    if ok { out } else { 0 }
 }
 
-/// Returns the equipped firearm hash when the player is holding a gun, or `None` when unarmed,
-/// holding melee, or holding a thrown item.
-fn player_held_firearm(g: &Game<'_>, me: &Ped<'_>) -> Option<u32> {
-    let w = me.weapon_in_hand().ok().flatten()?;
-    if is_ped_armed_with_gun(me) {
-        return Some(w.hash());
+/// Reads GTA VI's `IS_PED_ARMED` flags (`1 = melee`, `2 = guns`, `4 = thrown`) as a 3-bit mask.
+fn read_ped_armed_bits(ped: &Ped<'_>) -> u32 {
+    let Ok(h) = ped.handle() else {
+        return 0;
+    };
+    let mut bits = 0u32;
+    for flag in [IS_PED_ARMED_MELEE, IS_PED_ARMED_GUNS, IS_PED_ARMED_THROWN] {
+        let mut a = Args::new();
+        a.handle(h).u32(flag);
+        // SAFETY: verified GTA VI 1.0.2.1 `IS_PED_ARMED` `(Handle, u32) -> bool`.
+        if unsafe { raw::call(&viper_rt::layout::game::IS_PED_ARMED, &a, 1) }.bool() {
+            bits |= flag;
+        }
     }
-    // Fallback for exotic firearms (e.g. heavy / stun gun) via the game's weapon group catalog.
-    let catalog_gun = g
-        .weapons()
-        .iter()
-        .find(|wm| wm.weapon == w)
-        .is_some_and(|wm| is_weapon_group_firearm(&wm.group));
-    catalog_gun.then_some(w.hash())
+    bits
+}
+
+/// Prologue-verified direct read of the ped's right-hand weapon hash from `CPedWeaponManager`'s
+/// equip slots (`EQUIP_SLOTS_GET_WEAPON_HASH(wm + WEAPON_MGR_EQUIP_SLOTS, 0)`), bypassing script
+/// `IS_PED_ARMED` filtering.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn read_equip_slot0_weapon_hash(ped: &Ped<'_>) -> u32 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    use viper_rt::engine;
+    use viper_rt::layout::game as gl;
+
+    static SITES_OK: AtomicU8 = AtomicU8::new(0); // 0 = unchecked, 1 = ok, 2 = mismatch
+    let ok = match SITES_OK.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let v = verify_site(
+                gl::PED_WEAPON_MGR_COMPONENT.rva,
+                gl::PED_WEAPON_MGR_COMPONENT.bytes,
+            )
+            .is_some()
+                && verify_site(
+                    gl::EQUIP_SLOTS_GET_WEAPON_HASH.rva,
+                    gl::EQUIP_SLOTS_GET_WEAPON_HASH.bytes,
+                )
+                .is_some();
+            SITES_OK.store(if v { 1 } else { 2 }, Ordering::Relaxed);
+            v
+        }
+    };
+    if !ok {
+        return 0;
+    }
+    let ptr = ped.entity().address();
+    if ptr < 0x1_0000 || ptr >= 0x0000_7FFF_FFFF_0000 || (ptr & 3) != 0 {
+        return 0;
+    }
+    // SAFETY: both function prologues verified once via `verify_site`; `ptr` is a live `CPed`.
+    unsafe {
+        let wm_fn: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(gl::PED_WEAPON_MGR_COMPONENT.rva));
+        let wm = wm_fn(engine::entity_id(ptr));
+        if wm < 0x1_0000 || wm >= 0x0000_7FFF_FFFF_0000 {
+            return 0;
+        }
+        let get_hash: extern "C" fn(usize, u32) -> u32 =
+            core::mem::transmute(game_addr(gl::EQUIP_SLOTS_GET_WEAPON_HASH.rva));
+        get_hash(wm + gl::WEAPON_MGR_EQUIP_SLOTS, 0)
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+fn read_equip_slot0_weapon_hash(_ped: &Ped<'_>) -> u32 {
+    0
+}
+
+/// Session-cached lightweight view of GTA VI's weapon catalog (zero per-tick allocations).
+#[derive(Default)]
+struct WeaponCatalogCache {
+    loaded: bool,
+    entries: Vec<(u32, WeaponCategory)>,
+    /// Firearm hashes sorted by sidearm-first draw priority `(priority, hash)`.
+    firearms_by_priority: Vec<(u8, u32)>,
+}
+
+impl WeaponCatalogCache {
+    fn ensure_loaded(&mut self, g: &Game<'_>) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        for wm in g.weapons() {
+            let h = wm.weapon.hash();
+            let cat = classify_weapon_group(&wm.group);
+            self.entries.push((h, cat));
+            if let WeaponCategory::Firearm { priority } = cat {
+                if !is_unarmed_hash(h) && !is_known_melee_or_thrown_hash(h) {
+                    self.firearms_by_priority.push((priority, h));
+                }
+            }
+        }
+        self.firearms_by_priority.sort_by_key(|&(prio, h)| (prio, h));
+    }
+
+    fn category_of(&self, hash: u32) -> WeaponCategory {
+        if is_unarmed_hash(hash) {
+            return WeaponCategory::Unarmed;
+        }
+        self.entries
+            .iter()
+            .find(|&&(h, _)| h == hash)
+            .map_or(WeaponCategory::Unknown, |&(_, c)| c)
+    }
+
+    fn best_inventory_firearm(&self, me: &Ped<'_>) -> Option<u32> {
+        for &(_, h) in &self.firearms_by_priority {
+            if me.has_weapon(Weapon::from_hash(h)).unwrap_or(false) {
+                return Some(h);
+            }
+        }
+        None
+    }
+}
+
+/// Probes the player's live weapon, equip slot, recent held firearm, and (optionally fresh)
+/// inventory firearms, updating `st.last_held_firearm` whenever a live firearm is observed.
+fn probe_and_resolve_player_firearm(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    st: &mut ModState,
+    now: u64,
+    force_inventory_scan: bool,
+) -> (FirearmResolution, FirearmProbe) {
+    st.weapon_cache.ensure_loaded(g);
+    let raw_weapon_hash = read_raw_current_weapon_hash(me);
+    let equip_slot0_hash = read_equip_slot0_weapon_hash(me);
+    let armed_bits = read_ped_armed_bits(me);
+    let held_hash = live_held_weapon_hash(raw_weapon_hash, equip_slot0_hash);
+    let held_category = if held_hash != 0 {
+        st.weapon_cache.category_of(held_hash)
+    } else {
+        WeaponCategory::Unarmed
+    };
+
+    // Check live held firearm first so we avoid touching inventory at 60 Hz when armed in hand.
+    let live_only_probe = FirearmProbe {
+        raw_weapon_hash,
+        equip_slot0_hash,
+        armed_bits,
+        held_category,
+        last_held_firearm: None,
+        last_held_still_in_inventory: false,
+        best_inventory_firearm: None,
+        now_ms: now,
+    };
+    let live_res = resolve_firearm(live_only_probe);
+    if let Some(h) = live_res.hash {
+        st.last_held_firearm = Some((h, now));
+        return (live_res, live_only_probe);
+    }
+    if live_res.source == FirearmSource::RejectedMeleeOrThrown {
+        return (live_res, live_only_probe);
+    }
+
+    // Hands are empty (`HANDS`/`UNARMED`/`0`): check whether last-held firearm is still carried
+    // and (at most every 1s, or immediately on Execute press) check holstered inventory firearms.
+    let last_held_still_in_inventory = st
+        .last_held_firearm
+        .is_some_and(|(h, _)| me.has_weapon(Weapon::from_hash(h)).unwrap_or(false));
+    let best_inventory_firearm = if force_inventory_scan
+        || st
+            .cached_inventory_firearm
+            .is_none_or(|(_, ts)| now.saturating_sub(ts) >= INVENTORY_FIREARM_REFRESH_MS)
+    {
+        let found = st.weapon_cache.best_inventory_firearm(me);
+        st.cached_inventory_firearm = Some((found, now));
+        found
+    } else {
+        st.cached_inventory_firearm.and_then(|(found, _)| found)
+    };
+
+    let full_probe = FirearmProbe {
+        raw_weapon_hash,
+        equip_slot0_hash,
+        armed_bits,
+        held_category,
+        last_held_firearm: st.last_held_firearm,
+        last_held_still_in_inventory,
+        best_inventory_firearm,
+        now_ms: now,
+    };
+    (resolve_firearm(full_probe), full_probe)
 }
 
 /// Applies `amount` damage to `target` attributed to `source` and `weapon_hash` via GTA VI's
@@ -2419,6 +2908,11 @@ struct ModState {
     shown_hold_prompt: Option<String>,
     hold_prompt_paused_until_ms: u64,
     chord_suppress_until_ms: u64,
+    suppress_lb_until_release: bool,
+    hold_suppress_tail_until_ms: u64,
+    weapon_cache: WeaponCatalogCache,
+    last_held_firearm: Option<(u32, u64)>,
+    cached_inventory_firearm: Option<(Option<u32>, u64)>,
     natives: Natives,
     tick_task: Option<TaskId>,
     saved_overrides: Option<SavedHostageOverrides>,
@@ -2447,6 +2941,11 @@ impl ModState {
             shown_hold_prompt: None,
             hold_prompt_paused_until_ms: 0,
             chord_suppress_until_ms: 0,
+            suppress_lb_until_release: false,
+            hold_suppress_tail_until_ms: 0,
+            weapon_cache: WeaponCatalogCache::default(),
+            last_held_firearm: None,
+            cached_inventory_firearm: None,
             natives: Natives::new(),
             tick_task: None,
             saved_overrides: None,
@@ -2709,7 +3208,7 @@ fn player_hold_block_reason(
     // the walk-up / mount animation.
     let enter_input_near_vehicle = if check_enter_input && !viper::host::any_menu_blocking() {
         let enter_pressed = controls::pressed(g, controls::ENTER);
-        let lb_held = read_game_pad_devices_input().lb
+        let lb_held = read_game_pad_devices_input().0.lb
             || ctrl_down(g, natives, CTRL_LB_HELD)
             || ctrl_down(g, natives, CTRL_OPEN_WHEEL_MENU)
             || ctrl_down(g, natives, CTRL_SELECT_WEAPON)
@@ -2854,7 +3353,8 @@ fn update_hold_prompt(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now: u64) {
         return;
     }
     refresh_glyph_style(g, st, now);
-    let has_firearm = player_held_firearm(g, me).is_some();
+    let (res, _) = probe_and_resolve_player_firearm(g, me, st, now, false);
+    let has_firearm = res.hash.is_some();
     let line = format_hold_prompt(
         st.active_device,
         st.glyph_style,
@@ -3116,6 +3616,9 @@ fn action_grab_or_release(g: &Game<'_>, state: &SharedState) -> Result<()> {
     {
         let mut st = state.borrow_mut();
         st.hold_prompt_paused_until_ms = 0;
+        // Seed live firearm + inventory cache on grab so `Execute (Gun)` works immediately even if
+        // `L1` from the grab chord momentarily flickered weapon state.
+        let _ = probe_and_resolve_player_firearm(g, &me, &mut st, now, true);
         update_hold_prompt(g, &me, &mut st, now);
     }
     viper::log!(
@@ -3172,7 +3675,11 @@ fn action_knockout_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
     let Ok(me) = g.player() else {
         return Ok(());
     };
-    let armed_strike = player_held_firearm(g, &me).is_some();
+    let armed_strike = {
+        let mut st = state.borrow_mut();
+        let (res, _) = probe_and_resolve_player_firearm(g, &me, &mut st, now, false);
+        res.hash.is_some() && !res.needs_draw
+    };
     let started = {
         let mut st = state.borrow_mut();
         st.sm.start_knockout(armed_strike, now)
@@ -3215,8 +3722,24 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
         return Ok(());
     }
 
-    let firearm = player_held_firearm(g, &me);
-    if firearm.is_none() {
+    let (res, probe) = {
+        let mut st = state.borrow_mut();
+        probe_and_resolve_player_firearm(g, &me, &mut st, now, true)
+    };
+    viper::log!(
+        "hostage-shield v{MOD_VERSION}: execute pressed (raw_weapon={:#010x} slot0={:#010x} armed_bits={:#x} cat={:?} last_gun={:#010x} inv_gun={:#010x} resolved={:#010x} source={:?} needs_draw={})",
+        probe.raw_weapon_hash,
+        probe.equip_slot0_hash,
+        probe.armed_bits,
+        probe.held_category,
+        probe.last_held_firearm.map_or(0, |(h, _)| h),
+        probe.best_inventory_firearm.unwrap_or(0),
+        res.hash.unwrap_or(0),
+        res.source,
+        res.needs_draw
+    );
+
+    let Some(resolved_hash) = res.hash else {
         let hint = {
             let mut st = state.borrow_mut();
             refresh_glyph_style(g, &mut st, now);
@@ -3230,13 +3753,16 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
         };
         let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_NO);
         let _ = g.notify(&hint);
-        viper::log!("hostage-shield v{MOD_VERSION}: gun execute gated (no firearm equipped)");
         return Ok(());
+    };
+
+    if res.needs_draw {
+        let _ = me.select_weapon(Weapon::from_hash(resolved_hash));
     }
 
     let started = {
         let mut st = state.borrow_mut();
-        st.sm.start_gun_execute(firearm, now)
+        st.sm.start_gun_execute(Some(resolved_hash), res.needs_draw, now)
     };
     let Some((addr, slot, weapon_hash)) = started else {
         return Ok(());
@@ -3255,7 +3781,9 @@ fn action_execute_hostage(g: &Game<'_>, state: &SharedState) -> Result<()> {
         HOSTAGE_HOLD_OFFSET,
     );
     viper::log!(
-        "hostage-shield v{MOD_VERSION}: started gun execute finisher (weapon={weapon_hash:#010x})"
+        "hostage-shield v{MOD_VERSION}: started gun execute finisher (weapon={weapon_hash:#010x} source={:?} needs_draw={})",
+        res.source,
+        res.needs_draw
     );
     ensure_tick_loop(g, state);
     Ok(())
@@ -3603,9 +4131,12 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                 }
             }
         }
-        FinisherKind::GunExecute { weapon_hash } => {
+        FinisherKind::GunExecute {
+            weapon_hash,
+            needs_draw,
+        } => {
             if !impact_done {
-                // Keep gun triggers suppressed during the brief 140 ms barrel-raise wind-up.
+                // Keep gun triggers suppressed during the brief barrel-raise wind-up.
                 controls::disable(g, controls::ATTACK);
                 controls::disable(g, CTRL_ATTACK2);
 
@@ -3619,7 +4150,12 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                     .or_else(|| h.position().ok().map(|p| Vec3::new(p.x, p.y, p.z + 0.62)))
                     .unwrap_or(Vec3::ZERO);
 
-                if elapsed_ms < GUN_EXECUTE_WINDUP_MS {
+                let windup_ms = if needs_draw {
+                    GUN_EXECUTE_DRAW_WINDUP_MS
+                } else {
+                    GUN_EXECUTE_WINDUP_MS
+                };
+                if elapsed_ms < windup_ms {
                     arm_ik::update(
                         &me,
                         &h,
@@ -3628,7 +4164,7 @@ fn tick_finisher(g: &Game<'_>, state: &SharedState, now: u64) {
                         HOSTAGE_HOLD_OFFSET,
                         bone_world_pos,
                     );
-                    let t = (elapsed_ms as f32 / GUN_EXECUTE_WINDUP_MS as f32).clamp(0.35, 1.0);
+                    let t = (elapsed_ms as f32 / windup_ms as f32).clamp(0.35, 1.0);
                     arm_ik::update_right_arm_finisher(
                         &me,
                         Some(head_pos),
@@ -3815,6 +4351,7 @@ fn read_native_controller_input(g: &Game<'_>, natives: &mut Natives) -> Controll
             || ctrl_down(g, natives, CTRL_OPEN_WHEEL_MENU)
             || ctrl_down(g, natives, CTRL_SELECT_WEAPON)
             || ctrl_down(g, natives, CTRL_FRONTEND_LB),
+        rb: ctrl_down(g, natives, controls::COVER) || ctrl_down(g, natives, CTRL_FRONTEND_RB),
         face_y: ctrl_down(g, natives, controls::ENTER)
             || ctrl_down(g, natives, CTRL_FRONTEND_Y),
         // Note: intentionally excludes `INPUT_MELEE_ATTACK` (which shares R2/RT Shoot on pads!).
@@ -3835,24 +4372,69 @@ fn read_native_controller_input(g: &Game<'_>, natives: &mut Natives) -> Controll
         dpad_down: ctrl_down(g, natives, CTRL_CHARACTER_WHEEL)
             || ctrl_down(g, natives, CTRL_HUD_SPECIAL)
             || ctrl_down(g, natives, CTRL_FRONTEND_DOWN),
+        back: false,
+        start: false,
     }
 }
 
-fn suppress_lb_chord_controls(g: &Game<'_>, suppress_wheel: bool, suppress_face_a: bool) {
-    // Use targeted `controls::disable` (never `disable_with_related` on melee/shoot) so holding
-    // `L1/LB` never disables `INPUT_AIM` (L2/LT) or `INPUT_ATTACK` (R2/RT)!
+/// Suppresses GTA VI weapon-wheel, quick-holster, enter-vehicle, and cancel/melee controls during
+/// `L1/LB + Triangle/Y` grab and its post-grab release tail so lifting `L1/LB` never flashes the
+/// weapon wheel or holsters the player's gun. Never touches `INPUT_AIM` (L2/LT) or `INPUT_ATTACK`
+/// (R2/RT).
+fn suppress_lb_grab_controls(g: &Game<'_>, suppress_wheel: bool) {
     if suppress_wheel {
         controls::disable(g, CTRL_OPEN_WHEEL_MENU);
         controls::disable(g, CTRL_SELECT_WEAPON);
+        controls::disable(g, CTRL_LB_HELD);
+        controls::disable(g, CTRL_FRONTEND_LB);
     }
     controls::disable(g, controls::ENTER);
+    controls::disable(g, CTRL_FRONTEND_Y);
+    controls::disable(g, CTRL_FRONTEND_CANCEL);
+    controls::disable(g, CTRL_GAME_MENU_CANCEL);
     controls::disable(g, controls::RELOAD);
     controls::disable(g, controls::JUMP);
     controls::disable(g, CTRL_MELEE_ATTACK_LIGHT);
+    controls::disable(g, CTRL_MELEE_ATTACK_HEAVY);
+    controls::disable(g, CTRL_MELEE_ATTACK_ALTERNATE);
     controls::disable(g, CTRL_MELEE_BLOCK);
-    if suppress_face_a {
-        controls::disable(g, controls::SPRINT);
-        controls::disable(g, controls::FRONTEND_ACCEPT);
+    controls::disable(g, CTRL_MELEE_GRAPPLE);
+}
+
+/// Continuously suppresses the game's native bindings for our zero-conflict single-press hold
+/// actions while holding a hostage (and during the brief post-action release tail) so pressing
+/// `R1/RB` (Throw), `D-Pad Right` (Release), `D-Pad Up` (Knockout), or `D-Pad Down` (Execute)
+/// never triggers Cover, Context, Phone, or Character Wheel — while leaving `L2` (Aim), `R2`
+/// (Shoot), `Circle` (Reload), `Cross` (Sprint), and `L1` (Weapon Wheel) 100% free!
+fn suppress_hold_pad_controls(g: &Game<'_>, preset: ControllerPreset) {
+    match preset {
+        ControllerPreset::SmartHold => {
+            controls::disable(g, controls::COVER);
+            controls::disable(g, CTRL_FRONTEND_RB);
+            controls::disable(g, controls::CONTEXT);
+            controls::disable(g, CTRL_CONTEXT_SECONDARY);
+            controls::disable(g, CTRL_FRONTEND_RIGHT);
+            controls::disable(g, controls::PHONE);
+            controls::disable(g, CTRL_PHONE_UP);
+            controls::disable(g, CTRL_FRONTEND_UP);
+            controls::disable(g, CTRL_CHARACTER_WHEEL);
+            controls::disable(g, CTRL_HUD_SPECIAL);
+            controls::disable(g, CTRL_FRONTEND_DOWN);
+        }
+        ControllerPreset::Dpad => {
+            controls::disable(g, controls::CONTEXT);
+            controls::disable(g, CTRL_CONTEXT_SECONDARY);
+            controls::disable(g, CTRL_FRONTEND_RIGHT);
+            controls::disable(g, CTRL_DETONATE);
+            controls::disable(g, CTRL_FRONTEND_LEFT);
+            controls::disable(g, controls::PHONE);
+            controls::disable(g, CTRL_PHONE_UP);
+            controls::disable(g, CTRL_FRONTEND_UP);
+            controls::disable(g, CTRL_CHARACTER_WHEEL);
+            controls::disable(g, CTRL_HUD_SPECIAL);
+            controls::disable(g, CTRL_FRONTEND_DOWN);
+        }
+        ControllerPreset::Off => {}
     }
 }
 
@@ -3883,19 +4465,31 @@ fn has_nearby_ped_candidate(g: &Game<'_>, me: &Ped<'_>, max_range_m: f32) -> boo
 }
 
 fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Result<()> {
-    let (preset, is_holding, grab_range_m, suppress_until_ms) = {
+    let (
+        preset,
+        is_holding,
+        grab_range_m,
+        suppress_until_ms,
+        suppress_lb_until_release,
+        hold_suppress_tail_until_ms,
+        active_device,
+    ) = {
         let st = state.borrow();
         (
             st.config.controller_preset,
             st.sm.is_holding(),
             st.config.grab_range_m(),
             st.chord_suppress_until_ms,
+            st.suppress_lb_until_release,
+            st.hold_suppress_tail_until_ms,
+            st.active_device,
         )
     };
 
     if preset == ControllerPreset::Off {
         // Keep edge state clean if user disabled controller support.
         let mut st = state.borrow_mut();
+        st.suppress_lb_until_release = false;
         st.pad_poll
             .poll(preset, ControllerInput::default(), is_holding, false, now);
         return Ok(());
@@ -3904,8 +4498,9 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
     let menu_blocking = viper::host::any_menu_blocking();
     let pad = pad::read_game_pad(now);
     let pad_input = ControllerInput::from_pad(&pad);
-    let raw_pad_input = read_game_pad_devices_input();
+    let (raw_pad_input, raw_pad_connected) = read_game_pad_devices_input();
     let physical_pad = pad_input.merge(raw_pad_input);
+    let pad_connected = pad.connected || raw_pad_connected;
     let pad_stick_or_trig = pad.left_trigger > 40
         || pad.right_trigger > 40
         || pad.left_stick_x.unsigned_abs() > 12_000
@@ -3913,27 +4508,41 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
     if physical_pad.any_pressed() || pad_stick_or_trig {
         state.borrow_mut().active_device = ActiveInputDevice::Controller;
     }
-    let native_input = {
-        let mut st = state.borrow_mut();
-        read_native_controller_input(g, &mut st.natives)
-    };
-    let input = physical_pad.merge(native_input);
 
-    // Suppress conflicting controls during the brief post-chord tail window.
-    if !menu_blocking && now < suppress_until_ms {
-        suppress_lb_chord_controls(g, true, true);
+    // When a physical/game pad device is connected, read exclusively from hardware pad state
+    // (`read_game_pad` + `PAD_DEVICES`) so keyboard `Q`/`E`/`Alt` keys never bleed into pad
+    // actions and `CControl` disables never blind our button detector. Fall back to native
+    // gameplay controls only if no pad device reports connected AND the user is in controller mode.
+    let input = if pad_connected {
+        physical_pad
+    } else if active_device == ActiveInputDevice::Controller {
+        let native_input = {
+            let mut st = state.borrow_mut();
+            read_native_controller_input(g, &mut st.natives)
+        };
+        physical_pad.merge(native_input)
+    } else {
+        physical_pad
+    };
+
+    // Release post-grab L1 suppression only once L1 is physically lifted AND the tail has elapsed.
+    if suppress_lb_until_release && !input.lb && now >= suppress_until_ms {
+        state.borrow_mut().suppress_lb_until_release = false;
     }
 
-    // In D-Pad preset while holding a hostage, suppress conflicting D-Pad gameplay actions so
-    // D-Pad Left (Throw), D-Pad Up (Knockout), and D-Pad Down (Execute) fire cleanly.
-    if !menu_blocking && preset == ControllerPreset::Dpad && is_holding {
-        controls::disable(g, controls::PHONE);
-        controls::disable(g, CTRL_FRONTEND_UP);
-        controls::disable(g, CTRL_DETONATE);
-        controls::disable(g, CTRL_FRONTEND_LEFT);
-        controls::disable(g, CTRL_CHARACTER_WHEEL);
-        controls::disable(g, CTRL_HUD_SPECIAL);
-        controls::disable(g, CTRL_FRONTEND_DOWN);
+    // Suppress L1 weapon-wheel / grab controls during the post-grab release tail so lifting L1
+    // right after grabbing never flashes the weapon wheel or quick-holsters your gun!
+    if !menu_blocking && (now < suppress_until_ms || (suppress_lb_until_release && input.lb)) {
+        suppress_lb_grab_controls(g, true);
+    }
+
+    // Continuously suppress conflicting single-press hold controls (Cover on R1/RB, Context /
+    // Phone / Character Wheel on D-Pad) while holding a hostage and during the post-action tail.
+    let suppress_hold_now =
+        !menu_blocking && (is_holding || now < hold_suppress_tail_until_ms)
+            && (pad_connected || active_device == ActiveInputDevice::Controller);
+    if suppress_hold_now {
+        suppress_hold_pad_controls(g, preset);
     }
 
     let action = {
@@ -3942,29 +4551,31 @@ fn poll_controller_actions(g: &Game<'_>, state: &SharedState, now: u64) -> Resul
             .poll(preset, input, is_holding, menu_blocking, now)
     };
 
-    // For `L1/LB + Face Buttons`, suppress conflicting enter-vehicle / reload / melee / weapon-wheel
-    // controls while holding L1/LB on foot near a target or while holding a hostage so chords feel crisp.
-    if !menu_blocking && preset == ControllerPreset::LbFace && input.lb {
+    // In `SmartHold` when idle on foot near a grabbable ped, suppress `L1` weapon-wheel &
+    // enter-vehicle while holding `L1` so `L1/LB + Tri/Y` grabs cleanly without opening the wheel.
+    if !menu_blocking && preset == ControllerPreset::SmartHold && !is_holding && input.lb {
         if let Ok(me) = g.player() {
             let able = {
                 let mut st = state.borrow_mut();
                 is_player_able_to_hold(g, &me, &mut st.natives)
             };
-            if able && (is_holding || has_nearby_ped_candidate(g, &me, grab_range_m + FLEEING_GRAB_BONUS_M))
-            {
-                // Always suppress weapon wheel when physical pad LB is down (unaffected by native disable)
-                // or when a chord action just fired; always suppress face-button gameplay actions.
-                let suppress_wheel = physical_pad.lb || action.is_some();
-                suppress_lb_chord_controls(g, suppress_wheel, is_holding);
+            if able && has_nearby_ped_candidate(g, &me, grab_range_m + FLEEING_GRAB_BONUS_M) {
+                suppress_lb_grab_controls(g, true);
             }
         }
     }
 
     if let Some(act) = action {
         state.borrow_mut().active_device = ActiveInputDevice::Controller;
-        if preset == ControllerPreset::LbFace {
-            state.borrow_mut().chord_suppress_until_ms = now.saturating_add(CHORD_SUPPRESS_TAIL_MS);
-            suppress_lb_chord_controls(g, true, is_holding);
+        if preset == ControllerPreset::SmartHold && !is_holding && act == ControllerAction::GrabOrRelease {
+            let mut st = state.borrow_mut();
+            st.chord_suppress_until_ms = now.saturating_add(CHORD_SUPPRESS_TAIL_MS);
+            st.suppress_lb_until_release = true;
+            suppress_lb_grab_controls(g, true);
+        } else {
+            state.borrow_mut().hold_suppress_tail_until_ms =
+                now.saturating_add(HOLD_ACTION_SUPPRESS_TAIL_MS);
+            suppress_hold_pad_controls(g, preset);
         }
         match act {
             ControllerAction::GrabOrRelease => {
@@ -4494,11 +5105,16 @@ impl HostageMenu {
             knockout: k,
             execute: x,
         } = &st.keys;
-        let grab_label = match (holding, cfg.controller_preset.grab_hint()) {
-            (true, Some(pad)) => format!("Release Hostage ({h} / {pad})"),
-            (true, None) => format!("Release Hostage ({h})"),
-            (false, Some(pad)) => format!("Grab Hostage ({h} / {pad})"),
-            (false, None) => format!("Grab Hostage ({h})"),
+        let grab_label = if holding {
+            match cfg.controller_preset.release_hint() {
+                Some(pad) => format!("Release Hostage ({h} / {pad})"),
+                None => format!("Release Hostage ({h})"),
+            }
+        } else {
+            match cfg.controller_preset.grab_hint() {
+                Some(pad) => format!("Grab Hostage ({h} / {pad})"),
+                None => format!("Grab Hostage ({h})"),
+            }
         };
         let throw_label = match cfg.controller_preset.throw_hint() {
             Some(pad) => format!("Throw Hostage ({j} / {pad})"),
@@ -4513,8 +5129,8 @@ impl HostageMenu {
             None => format!("Execute with Gun ({x})"),
         };
         let controller_desc = match cfg.controller_preset {
-            ControllerPreset::LbFace => {
-                "PS5 & Xbox: Hold L1/LB + Tri/Y (Grab/Release), O/B (Throw), X/A (Knockout), Sq/X (Execute Gun)."
+            ControllerPreset::SmartHold => {
+                "PS5 & Xbox: L1/LB + Tri/Y (Grab), R1/RB (Throw), D-Right (Release), D-Up (Knockout), D-Down (Execute Gun). Zero L1 weapon-wheel conflict."
             }
             ControllerPreset::Dpad => {
                 "PS5 & Xbox: D-Right (Grab/Release), D-Left (Throw), D-Up (Knockout), D-Down (Execute Gun)."
@@ -4802,11 +5418,11 @@ mod tests {
         // Idle -> Holding -> Finishing(GunExecute) -> Executed -> Idle
         assert!(sm.grab(0x2222, 9, 1900));
         // Unarmed gun execute is strictly rejected and keeps Holding intact.
-        assert_eq!(sm.start_gun_execute(None, 2000), None);
+        assert_eq!(sm.start_gun_execute(None, false, 2000), None);
         assert!(sm.is_holding());
         // Armed gun execute transitions cleanly through Finishing -> Executed -> Idle.
         assert_eq!(
-            sm.start_gun_execute(Some(0x1B06_D571), 2100),
+            sm.start_gun_execute(Some(0x1B06_D571), false, 2100),
             Some((0x2222, 9, 0x1B06_D571))
         );
         assert!(sm.is_finishing());
@@ -4814,7 +5430,14 @@ mod tests {
         assert_eq!(sm.status_label(), "Executing (Gun)...");
         assert_eq!(
             sm.complete_finisher(2380),
-            Some((0x2222, 9, FinisherKind::GunExecute { weapon_hash: 0x1B06_D571 }))
+            Some((
+                0x2222,
+                9,
+                FinisherKind::GunExecute {
+                    weapon_hash: 0x1B06_D571,
+                    needs_draw: false,
+                }
+            ))
         );
         assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2380 });
         assert_eq!(sm.tick(2550), HostagePhase::Idle);
@@ -4948,17 +5571,17 @@ mod tests {
     }
 
     #[test]
-    fn controller_preset_lb_face_actions_and_holding_gating() {
+    fn controller_preset_smart_hold_actions_and_holding_gating() {
         let mut poll = ControllerPollState::default();
         let none = ControllerInput::default();
 
-        // Face buttons alone without L1/LB never trigger.
+        // Face buttons alone without L1/LB never grab when idle.
         let y_only = ControllerInput {
             face_y: true,
             ..Default::default()
         };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, y_only, false, false, 1000),
+            poll.poll(ControllerPreset::SmartHold, y_only, false, false, 1000),
             None
         );
 
@@ -4969,66 +5592,74 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1100),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 1100),
             Some(ControllerAction::GrabOrRelease)
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, true, false, 1200),
+            poll.poll(ControllerPreset::SmartHold, none, true, false, 1200),
             None
         );
 
-        // L1/LB + Circle/B does nothing when NOT holding, throws when holding.
-        let lb_b = ControllerInput {
-            lb: true,
-            face_b: true,
+        // Single-press R1/RB does nothing when NOT holding, throws immediately when holding (no L1!).
+        let rb_only = ControllerInput {
+            rb: true,
             ..Default::default()
         };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_b, false, false, 1500),
+            poll.poll(ControllerPreset::SmartHold, rb_only, false, false, 1500),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 1520),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 1520),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_b, true, false, 1600),
+            poll.poll(ControllerPreset::SmartHold, rb_only, true, false, 1600),
             Some(ControllerAction::Throw)
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 1700),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 1700),
             None
         );
 
-        // L1/LB + Square/X does nothing when NOT holding, executes when holding.
-        let lb_x = ControllerInput {
-            lb: true,
-            face_x: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_x, false, false, 2000),
-            None
-        );
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 2020),
-            None
-        );
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_x, true, false, 2100),
-            Some(ControllerAction::Execute)
-        );
-
-        // D-Pad presses are ignored in LbFace preset.
-        let dpad_all = ControllerInput {
-            dpad_right: true,
-            dpad_left: true,
+        // Single-press D-Pad Down does nothing when NOT holding, executes when holding (no L1!).
+        let dpad_down = ControllerInput {
             dpad_down: true,
             ..Default::default()
         };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, dpad_all, true, false, 2500),
+            poll.poll(ControllerPreset::SmartHold, dpad_down, false, false, 2000),
             None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2020),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, dpad_down, true, false, 2100),
+            Some(ControllerAction::Execute)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2200),
+            None
+        );
+
+        // Single-press D-Pad Right releases when holding, but does NOT grab when idle in SmartHold.
+        let dpad_right = ControllerInput {
+            dpad_right: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, dpad_right, false, false, 2400),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2420),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, dpad_right, true, false, 2500),
+            Some(ControllerAction::GrabOrRelease)
         );
     }
 
@@ -5115,39 +5746,43 @@ mod tests {
 
         // First press at t=100 fires once.
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 100),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 100),
             Some(ControllerAction::GrabOrRelease)
         );
-        // Holding continuously (even past 250ms debounce) NEVER re-triggers grab+release!
+        // Holding continuously (even past debounce) NEVER re-triggers grab+release!
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 116),
+            poll.poll(ControllerPreset::SmartHold, lb_y, true, false, 116),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 500),
+            poll.poll(ControllerPreset::SmartHold, lb_y, true, false, 500),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2000),
+            poll.poll(ControllerPreset::SmartHold, lb_y, true, false, 2000),
             None
         );
 
-        // Release and re-press within 250ms debounce window is ignored.
+        // Release via D-Pad Right, then rapid re-press within debounce window is ignored.
+        let dpad_right = ControllerInput {
+            dpad_right: true,
+            ..Default::default()
+        };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, true, false, 2100),
+            poll.poll(ControllerPreset::SmartHold, none, true, false, 2100),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2150),
+            poll.poll(ControllerPreset::SmartHold, dpad_right, true, false, 2150),
             Some(ControllerAction::GrabOrRelease)
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 2200),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2200),
             None
         );
         assert_eq!(
             poll.poll(
-                ControllerPreset::LbFace,
+                ControllerPreset::SmartHold,
                 lb_y,
                 false,
                 false,
@@ -5155,14 +5790,14 @@ mod tests {
             ),
             None
         );
-        // Release and press at/after 250ms fires cleanly.
+        // Release and press at/after debounce fires cleanly.
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 2410),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2410),
             None
         );
         assert_eq!(
             poll.poll(
-                ControllerPreset::LbFace,
+                ControllerPreset::SmartHold,
                 lb_y,
                 false,
                 false,
@@ -5177,6 +5812,7 @@ mod tests {
         let mut poll = ControllerPollState::default();
         let all_down = ControllerInput {
             lb: true,
+            rb: true,
             face_y: true,
             face_b: true,
             face_a: true,
@@ -5185,6 +5821,8 @@ mod tests {
             dpad_left: true,
             dpad_up: true,
             dpad_down: true,
+            back: false,
+            start: false,
         };
         let none = ControllerInput::default();
 
@@ -5205,39 +5843,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, true, 1000),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, true, 1000),
             None
         );
         // Still held on the first frame after menu closes -> still suppressed until released!
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1050),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 1050),
             None
         );
         // After releasing and pressing fresh with menu closed -> triggers cleanly.
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 1100),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 1100),
             None
         );
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1400),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 1400),
             Some(ControllerAction::GrabOrRelease)
         );
     }
 
     #[test]
     fn controller_preset_persistence_and_pad_state_merge() {
-        assert_eq!(HostageConfig::default().controller_preset, ControllerPreset::LbFace);
-        assert_eq!(ControllerPreset::from_u64(0), ControllerPreset::LbFace);
+        assert_eq!(HostageConfig::default().controller_preset, ControllerPreset::SmartHold);
+        assert_eq!(ControllerPreset::from_u64(0), ControllerPreset::SmartHold);
         assert_eq!(ControllerPreset::from_u64(1), ControllerPreset::Dpad);
         assert_eq!(ControllerPreset::from_u64(2), ControllerPreset::Off);
-        assert_eq!(ControllerPreset::from_u64(99), ControllerPreset::LbFace);
+        assert_eq!(ControllerPreset::from_u64(99), ControllerPreset::SmartHold);
 
-        assert_eq!(ControllerPreset::LbFace.cycle(), ControllerPreset::Dpad);
+        assert_eq!(ControllerPreset::SmartHold.cycle(), ControllerPreset::Dpad);
         assert_eq!(ControllerPreset::Dpad.cycle(), ControllerPreset::Off);
-        assert_eq!(ControllerPreset::Off.cycle(), ControllerPreset::LbFace);
+        assert_eq!(ControllerPreset::Off.cycle(), ControllerPreset::SmartHold);
 
         let pad = PadState {
-            buttons: pad::BTN_LB | pad::BTN_Y,
+            buttons: pad::BTN_LB | pad::BTN_RB | pad::BTN_Y,
             connected: true,
             ..Default::default()
         };
@@ -5247,6 +5885,7 @@ mod tests {
         };
         let merged = ControllerInput::from_pad(&pad).merge(native);
         assert!(merged.lb);
+        assert!(merged.rb);
         assert!(merged.face_y);
         assert!(merged.dpad_right);
         assert!(!merged.face_b);
@@ -5682,30 +6321,34 @@ mod tests {
         let none = ControllerInput::default();
 
         // Grab first hostage.
+        let dpad_right = ControllerInput {
+            dpad_right: true,
+            ..Default::default()
+        };
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 1_000),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 1_000),
             Some(ControllerAction::GrabOrRelease)
         );
         assert!(sm.grab(0x1111, 1, 1_000));
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, true, false, 1_050),
+            poll.poll(ControllerPreset::SmartHold, none, true, false, 1_050),
             None
         );
 
-        // Release hostage at t=2_000.
+        // Release hostage at t=2_000 via single-press D-Pad Right.
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, true, false, 2_000),
+            poll.poll(ControllerPreset::SmartHold, dpad_right, true, false, 2_000),
             Some(ControllerAction::GrabOrRelease)
         );
         assert_eq!(sm.release(2_000), Some((0x1111, 1)));
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 2_050),
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 2_050),
             None
         );
 
         // Re-grab fleeing/same ped just 200ms later (past 150ms cooldown & 180ms debounce)!
         assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_y, false, false, 2_200),
+            poll.poll(ControllerPreset::SmartHold, lb_y, false, false, 2_200),
             Some(ControllerAction::GrabOrRelease)
         );
         assert!(sm.grab(0x1111, 1, 2_200));
@@ -5715,7 +6358,10 @@ mod tests {
     #[test]
     fn pad_device_button_bits_map_all_hostage_chords() {
         let lb_y = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 4));
-        assert!(lb_y.lb && lb_y.face_y && !lb_y.face_b && !lb_y.face_x);
+        assert!(lb_y.lb && lb_y.face_y && !lb_y.rb && !lb_y.face_b && !lb_y.face_x);
+
+        let rb_only = ControllerInput::from_pad_device_bits(1 << 3);
+        assert!(rb_only.rb && !rb_only.lb && !rb_only.face_b);
 
         let lb_b = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 5));
         assert!(lb_b.lb && lb_b.face_b && !lb_b.face_y);
@@ -5726,8 +6372,11 @@ mod tests {
         let lb_a = ControllerInput::from_pad_device_bits((1 << 2) | (1 << 6));
         assert!(lb_a.lb && lb_a.face_a && !lb_a.face_x);
 
+        let sys = ControllerInput::from_pad_device_bits((1 << 8) | (1 << 11));
+        assert!(sys.back && sys.start && !sys.rb && !sys.lb);
+
         let dpad = ControllerInput::from_pad_device_bits((1 << 12) | (1 << 13) | (1 << 14) | (1 << 15));
-        assert!(dpad.dpad_up && dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb);
+        assert!(dpad.dpad_up && dpad.dpad_right && dpad.dpad_down && dpad.dpad_left && !dpad.lb && !dpad.rb);
     }
 
     #[test]
@@ -5878,34 +6527,29 @@ mod tests {
         let mut poll = ControllerPollState::default();
         let none = ControllerInput::default();
 
-        // LbFace: L1/LB + Cross/A does nothing when NOT holding, triggers Knockout when holding.
-        let lb_a = ControllerInput {
-            lb: true,
-            face_a: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_a, false, false, 1_000),
-            None
-        );
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 1_050),
-            None
-        );
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, lb_a, true, false, 1_200),
-            Some(ControllerAction::Knockout)
-        );
-        assert_eq!(
-            poll.poll(ControllerPreset::LbFace, none, false, false, 1_300),
-            None
-        );
-
-        // Dpad: D-Pad Up does nothing when NOT holding, triggers Knockout when holding.
+        // SmartHold: D-Pad Up does nothing when NOT holding, triggers Knockout when holding (no L1!).
         let dpad_up = ControllerInput {
             dpad_up: true,
             ..Default::default()
         };
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, dpad_up, false, false, 1_000),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 1_050),
+            None
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, dpad_up, true, false, 1_200),
+            Some(ControllerAction::Knockout)
+        );
+        assert_eq!(
+            poll.poll(ControllerPreset::SmartHold, none, false, false, 1_300),
+            None
+        );
+
+        // Dpad: D-Pad Up does nothing when NOT holding, triggers Knockout when holding.
         assert_eq!(
             poll.poll(ControllerPreset::Dpad, dpad_up, false, false, 1_600),
             None
@@ -5936,7 +6580,7 @@ mod tests {
         // Cannot double-trigger Throw, Knockout, or Gun Execute while mid-finisher!
         assert_eq!(sm.throw(2_050), None);
         assert_eq!(sm.start_knockout(false, 2_050), None);
-        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), 2_050), None);
+        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), false, 2_050), None);
         assert_eq!(
             sm.complete_finisher(2_260),
             Some((0x1002, 2, FinisherKind::Knockout { armed_strike: false }))
@@ -5947,16 +6591,23 @@ mod tests {
 
         // 3. Grab -> Armed Gun Execute (unarmed gated first, then armed succeeds) -> ready
         assert!(sm.grab(0x1003, 3, 2_500));
-        assert_eq!(sm.start_gun_execute(None, 2_600), None);
+        assert_eq!(sm.start_gun_execute(None, false, 2_600), None);
         assert!(sm.is_holding()); // stayed cleanly in Holding!
         assert_eq!(
-            sm.start_gun_execute(Some(0x1B06_D571), 2_700),
+            sm.start_gun_execute(Some(0x1B06_D571), true, 2_700),
             Some((0x1003, 3, 0x1B06_D571))
         );
         assert!(sm.is_finishing());
         assert_eq!(
             sm.complete_finisher(2_990),
-            Some((0x1003, 3, FinisherKind::GunExecute { weapon_hash: 0x1B06_D571 }))
+            Some((
+                0x1003,
+                3,
+                FinisherKind::GunExecute {
+                    weapon_hash: 0x1B06_D571,
+                    needs_draw: true,
+                }
+            ))
         );
         assert_eq!(sm.phase(), HostagePhase::Executed { ended_ms: 2_990 });
         assert!(!sm.can_grab(3_080)); // inside cooldown
@@ -6041,7 +6692,7 @@ mod tests {
         let kb_armed = format_hold_prompt(
             ActiveInputDevice::Keyboard,
             PadGlyphStyle::Xbox,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
             true,
         );
@@ -6052,7 +6703,7 @@ mod tests {
         let kb_unarmed = format_hold_prompt(
             ActiveInputDevice::Keyboard,
             PadGlyphStyle::Xbox,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
             false,
         );
@@ -6060,28 +6711,32 @@ mod tests {
         assert!(kb_unarmed.contains("[5] Knockout"));
         assert!(!kb_unarmed.contains("Execute (Gun)"));
 
-        // Controller LbFace PlayStation vs Xbox:
+        // Controller SmartHold PlayStation vs Xbox (zero L1 in hold prompt!):
         let ps_armed = format_hold_prompt(
             ActiveInputDevice::Controller,
             PadGlyphStyle::PlayStation,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
             true,
         );
-        assert!(ps_armed.contains("(L1+Tri) Release"));
-        assert!(ps_armed.contains("(L1+X) Knockout"));
-        assert!(ps_armed.contains("(L1+Sq) Execute (Gun)"));
+        assert!(ps_armed.contains("(D-Right) Release"));
+        assert!(ps_armed.contains("(R1) Throw"));
+        assert!(ps_armed.contains("(D-Up) Knockout"));
+        assert!(ps_armed.contains("(D-Down) Execute (Gun)"));
+        assert!(!ps_armed.contains("L1"));
 
         let xb_unarmed = format_hold_prompt(
             ActiveInputDevice::Controller,
             PadGlyphStyle::Xbox,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
             false,
         );
-        assert!(xb_unarmed.contains("(LB+Y) Release"));
-        assert!(xb_unarmed.contains("(LB+A) Knockout"));
+        assert!(xb_unarmed.contains("(D-Right) Release"));
+        assert!(xb_unarmed.contains("(RB) Throw"));
+        assert!(xb_unarmed.contains("(D-Up) Knockout"));
         assert!(!xb_unarmed.contains("Execute (Gun)"));
+        assert!(!xb_unarmed.contains("LB"));
 
         // Controller D-Pad preset:
         let dpad_armed = format_hold_prompt(
@@ -6091,6 +6746,7 @@ mod tests {
             &keys,
             true,
         );
+        assert!(dpad_armed.contains("(D-Left) Throw"));
         assert!(dpad_armed.contains("(D-Up) Knockout"));
         assert!(dpad_armed.contains("(D-Down) Execute (Gun)"));
 
@@ -6098,14 +6754,14 @@ mod tests {
         let hint_ps = format_equip_gun_hint(
             ActiveInputDevice::Controller,
             PadGlyphStyle::PlayStation,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
         );
-        assert!(hint_ps.contains("L1+X"));
+        assert!(hint_ps.contains("D-Pad Up"));
         let hint_kb = format_equip_gun_hint(
             ActiveInputDevice::Keyboard,
             PadGlyphStyle::PlayStation,
-            ControllerPreset::LbFace,
+            ControllerPreset::SmartHold,
             &keys,
         );
         assert!(hint_kb.contains("[5]"));
@@ -6263,7 +6919,7 @@ mod tests {
         // Cannot double-trigger Throw, Knockout, or Gun Execute while launch sequence is active.
         assert_eq!(sm.start_throw(ThrowPower::Normal, 1_420), None);
         assert_eq!(sm.start_knockout(false, 1_420), None);
-        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), 1_420), None);
+        assert_eq!(sm.start_gun_execute(Some(0x1B06_D571), false, 1_420), None);
 
         // Finishing(Throw) -> Thrown -> Idle after POST_ACTION_COOLDOWN_MS (150ms).
         assert_eq!(
@@ -6325,5 +6981,252 @@ mod tests {
             HOSTAGE_HOLD_OFFSET,
         );
         assert!(shove_h[1] > 0.45 && shove_p[0] > 0.30);
+    }
+
+    #[test]
+    fn controller_smart_hold_zero_l1_or_button_collisions() {
+        let mut poll = ControllerPollState::default();
+        let none = ControllerInput::default();
+
+        // While holding, ALL 4 actions use distinct single-press buttons with L1 = false:
+        let actions: &[(ControllerInput, ControllerAction)] = &[
+            (ControllerInput { rb: true, ..Default::default() }, ControllerAction::Throw),
+            (ControllerInput { dpad_right: true, ..Default::default() }, ControllerAction::GrabOrRelease),
+            (ControllerInput { dpad_up: true, ..Default::default() }, ControllerAction::Knockout),
+            (ControllerInput { dpad_down: true, ..Default::default() }, ControllerAction::Execute),
+        ];
+        let mut t = 1_000u64;
+        for &(inp, expected) in actions {
+            assert!(!inp.lb, "hold actions must never require L1");
+            assert_eq!(
+                poll.poll(ControllerPreset::SmartHold, inp, true, false, t),
+                Some(expected)
+            );
+            t += 50;
+            assert_eq!(poll.poll(ControllerPreset::SmartHold, none, true, false, t), None);
+            t += 250;
+        }
+
+        // Pressing L1 + Circle/Square/Cross/Triangle or L1 + R1/D-Pad while holding NEVER fires a
+        // conflicting hostage action (keeps L1 weapon wheel 100% isolated from hold actions!).
+        for conflict in [
+            ControllerInput { lb: true, face_b: true, ..Default::default() },
+            ControllerInput { lb: true, face_x: true, ..Default::default() },
+            ControllerInput { lb: true, face_a: true, ..Default::default() },
+            ControllerInput { lb: true, face_y: true, ..Default::default() },
+            ControllerInput { lb: true, rb: true, ..Default::default() },
+            ControllerInput { lb: true, dpad_down: true, ..Default::default() },
+            // VIper's Create/View + D-Pad Down mod menu chord must NEVER execute the hostage!
+            ControllerInput { back: true, dpad_down: true, ..Default::default() },
+            ControllerInput { start: true, rb: true, ..Default::default() },
+        ] {
+            assert_eq!(
+                poll.poll(ControllerPreset::SmartHold, conflict, true, false, t),
+                None,
+                "input {conflict:?} must not trigger a hostage hold action"
+            );
+            assert_eq!(
+                poll.poll(ControllerPreset::Dpad, conflict, true, false, t + 10),
+                None,
+                "input {conflict:?} must not trigger a D-Pad hold action"
+            );
+            t += 250;
+        }
+
+        // Hint labels for all 4 hold actions in both presets are distinct and never mention L1/LB.
+        for preset in [ControllerPreset::SmartHold, ControllerPreset::Dpad] {
+            let hints = [
+                preset.release_hint().unwrap(),
+                preset.throw_hint().unwrap(),
+                preset.knockout_hint().unwrap(),
+                preset.execute_hint().unwrap(),
+            ];
+            for (i, a) in hints.iter().enumerate() {
+                assert!(!a.contains("L1") && !a.contains("LB"), "{preset:?} hold hint {a} uses L1/LB");
+                for (j, b) in hints.iter().enumerate() {
+                    if i != j {
+                        assert_ne!(a, b, "{preset:?} hold hints collide: {a}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn firearm_resolution_accepts_known_and_unknown_gtavi_firearms() {
+        let pistol_hash = 0x1B06_D571;
+        let unknown_vi_gun_hash = 0xCAFE_BEEF;
+
+        // 1. Confirmed catalog firearm in hand (even if IS_PED_ARMED transiently returned 0).
+        let r1 = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: pistol_hash,
+            armed_bits: 0,
+            held_category: classify_weapon_group("Pistol"),
+            now_ms: 5_000,
+            ..Default::default()
+        });
+        assert_eq!(r1.hash, Some(pistol_hash));
+        assert_eq!(r1.source, FirearmSource::HeldFirearm);
+        assert!(!r1.needs_draw);
+
+        // 2. Unknown GTA VI firearm hash (e.g., unnamed group `0xDC8F_B3E9` -> `""` or cop-dropped
+        //    weapon not in catalog) with `IS_PED_ARMED(2) == false`: MUST NOT be falsely rejected!
+        let r2 = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: unknown_vi_gun_hash,
+            armed_bits: 0,
+            held_category: classify_weapon_group(""),
+            now_ms: 5_000,
+            ..Default::default()
+        });
+        assert_eq!(r2.hash, Some(unknown_vi_gun_hash));
+        assert_eq!(r2.source, FirearmSource::UnknownHeldFirearm);
+        assert!(!r2.needs_draw);
+
+        // 3. Unknown hash WITH `IS_PED_ARMED(2)` set -> confirmed HeldFirearm.
+        let r3 = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: unknown_vi_gun_hash,
+            armed_bits: IS_PED_ARMED_GUNS,
+            held_category: WeaponCategory::Unknown,
+            now_ms: 5_000,
+            ..Default::default()
+        });
+        assert_eq!(r3.hash, Some(unknown_vi_gun_hash));
+        assert_eq!(r3.source, FirearmSource::HeldFirearm);
+        assert!(!r3.needs_draw);
+    }
+
+    #[test]
+    fn firearm_resolution_handles_equip_slot_transient_l1_unarmed_and_holstered_gun() {
+        let smg_hash = 0x2BE6_766B;
+        let pistol_hash = 0x1B06_D571;
+
+        // 1. `GET_CURRENT_PED_WEAPON` returned `HANDS`, but direct `EQUIP_SLOTS` slot 0 has the SMG.
+        let r_slot = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: WEAPON_HANDS_HASH,
+            equip_slot0_hash: smg_hash,
+            armed_bits: 0,
+            held_category: classify_weapon_group("SMG"),
+            now_ms: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(r_slot.hash, Some(smg_hash));
+        assert_eq!(r_slot.source, FirearmSource::HeldFirearm);
+        assert!(!r_slot.needs_draw);
+
+        // 2. `L1` weapon-wheel / quick-holster transiently cleared both `raw_weapon` and `slot0`
+        //    to `UNARMED`/`0` 600ms ago -> recovers `last_held_firearm` within grace window!
+        let r_recent = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: WEAPON_UNARMED_HASH,
+            equip_slot0_hash: 0,
+            armed_bits: 0,
+            held_category: WeaponCategory::Unarmed,
+            last_held_firearm: Some((smg_hash, 9_400)),
+            last_held_still_in_inventory: false,
+            best_inventory_firearm: None,
+            now_ms: 10_000,
+        });
+        assert_eq!(r_recent.hash, Some(smg_hash));
+        assert_eq!(r_recent.source, FirearmSource::RecentHeldFirearm);
+        assert!(r_recent.needs_draw);
+
+        // 3. `last_held_firearm` older than grace window STILL works if still in inventory!
+        let r_still_inv = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: WEAPON_HANDS_HASH,
+            equip_slot0_hash: 0,
+            armed_bits: 0,
+            held_category: WeaponCategory::Unarmed,
+            last_held_firearm: Some((smg_hash, 1_000)),
+            last_held_still_in_inventory: true,
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 20_000,
+        });
+        assert_eq!(r_still_inv.hash, Some(smg_hash));
+        assert_eq!(r_still_inv.source, FirearmSource::RecentHeldFirearm);
+        assert!(r_still_inv.needs_draw);
+
+        // 4. Player grabbed hostage with gun holstered (empty hands, no recent gun) -> draws best
+        //    inventory firearm!
+        let r_holstered = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: 0,
+            equip_slot0_hash: 0,
+            armed_bits: 0,
+            held_category: WeaponCategory::Unarmed,
+            last_held_firearm: None,
+            last_held_still_in_inventory: false,
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 20_000,
+        });
+        assert_eq!(r_holstered.hash, Some(pistol_hash));
+        assert_eq!(r_holstered.source, FirearmSource::HolsteredInventory);
+        assert!(r_holstered.needs_draw);
+    }
+
+    #[test]
+    fn firearm_resolution_strictly_rejects_melee_thrown_and_true_unarmed() {
+        let pistol_hash = 0x1B06_D571;
+        let knife_hash = 0x99B5_07EA;
+        let custom_melee_hash = 0xDEAD_0001;
+        let grenade_hash = 0x93E2_20BD;
+
+        // 1. Known melee hash (knife) is rejected even if a holstered pistol exists in inventory.
+        let r_knife = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: knife_hash,
+            armed_bits: IS_PED_ARMED_MELEE,
+            held_category: WeaponCategory::Unknown,
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(r_knife.hash, None);
+        assert_eq!(r_knife.source, FirearmSource::RejectedMeleeOrThrown);
+
+        // 2. Unlisted GTA VI melee weapon flagged by catalog `Melee` or `IS_PED_ARMED(1)` is rejected.
+        let r_melee_cat = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: custom_melee_hash,
+            armed_bits: 0,
+            held_category: classify_weapon_group("Melee"),
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(r_melee_cat.hash, None);
+        assert_eq!(r_melee_cat.source, FirearmSource::RejectedMeleeOrThrown);
+
+        let r_melee_flag = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: custom_melee_hash,
+            armed_bits: IS_PED_ARMED_MELEE,
+            held_category: WeaponCategory::Unknown,
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(r_melee_flag.hash, None);
+        assert_eq!(r_melee_flag.source, FirearmSource::RejectedMeleeOrThrown);
+
+        // 3. Thrown weapon (grenade) is rejected.
+        let r_thrown = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: grenade_hash,
+            armed_bits: IS_PED_ARMED_THROWN,
+            held_category: classify_weapon_group("Thrown"),
+            best_inventory_firearm: Some(pistol_hash),
+            now_ms: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(r_thrown.hash, None);
+        assert_eq!(r_thrown.source, FirearmSource::RejectedMeleeOrThrown);
+
+        // 4. Truly unarmed with expired last gun (dropped/not in inventory) & no inventory guns -> None.
+        let r_unarmed = resolve_firearm(FirearmProbe {
+            raw_weapon_hash: WEAPON_HANDS_HASH,
+            equip_slot0_hash: 0,
+            armed_bits: 0,
+            held_category: WeaponCategory::Unarmed,
+            last_held_firearm: Some((pistol_hash, 1_000)),
+            last_held_still_in_inventory: false,
+            best_inventory_firearm: None,
+            now_ms: 10_000,
+        });
+        assert_eq!(r_unarmed.hash, None);
+        assert_eq!(r_unarmed.source, FirearmSource::NoFirearm);
     }
 }
