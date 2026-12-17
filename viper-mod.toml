@@ -2,6 +2,6 @@
 id = "hostage-shield"
 dll = "viper_hostage_shield.dll"
 name = "Hostage Shield (Grab, Throw & Shoot)"
-description = "Grab any nearby NPC or police officer as a human shield anywhere in freeroam (2 or L1/LB + Tri/Y), disarm armed hostages on grab, aim and shoot enemies while holding them (with Escape Difficulty, human-shield bullet absorption, and enemy hesitation), throw them forward (3 or L1/LB + O/B), knock them out non-lethally via pistol-whip/elbow strike (5 or L1/LB + X/A), or execute them with a live gun headshot (4 or L1/LB + Sq/X). Includes device-aware button prompts, D-Pad preset, and Key Bindings."
+description = "Grab any nearby NPC or police officer as a human shield anywhere in freeroam (2 or L1/LB + Tri/Y), disarm armed hostages on grab, aim and shoot enemies while holding them (with Escape Difficulty, human-shield bullet absorption, and enemy hesitation), throw them forward (3 or R1/RB), release them (2 or D-Pad Right), knock them out non-lethally via pistol-whip/elbow strike (5 or D-Pad Up), or execute them with a live gun headshot (4 or D-Pad Down). Includes zero-conflict controller bindings, D-Pad preset, device-aware HUD prompts, and Key Bindings."
 license = "GPL-3.0-or-later"
 abi = 2

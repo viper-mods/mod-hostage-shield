@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.18
+
+- **Fixed: `L1` (`LB`) weapon-wheel conflict with throwing and hostage hold actions on PS5 DualSense / Xbox controllers!**
+  - **Root cause**: Previously, all four hold actions (`Release`, `Throw`, `Knockout`, `Execute`) used `L1/LB + Face` chords (including `L1 + Circle` for Throw and `L1 + Square` for Execute), while `L1` in GTA VI opens the weapon wheel and quick-holsters weapons — and `Circle`/`B` is Cancel/Reload! Furthermore, `L1` suppression only triggered after `L1` was already pressed (and was skipped when `physical_pad.lb` was false), allowing `L1` to leak into the weapon wheel and quick-holster right when pressing Throw or Execute.
+  - **Zero-Conflict Single-Press Hold Controls (`Smart Hold (R1/RB + D-Pad)` default preset)**:
+    - **Grab (on foot)**: `L1/LB + Triangle/Y` (familiar grab chord; now keeps `L1` weapon-wheel & enter-vehicle controls suppressed until `L1` is fully released + 350 ms tail so releasing `L1` after grabbing never flashes the weapon wheel or holsters your gun).
+    - **Throw**: single-press **`R1` / `RB`** (cover is cleanly suppressed while holding — zero `L1` weapon-wheel conflict, zero `Circle` reload conflict, and thumb never leaves the sticks!).
+    - **Release**: single-press **`D-Pad Right`** (`INPUT_CONTEXT` suppressed while holding).
+    - **Knockout (Non-Lethal)**: single-press **`D-Pad Up`** (`INPUT_PHONE` suppressed while holding).
+    - **Execute (Gun)**: single-press **`D-Pad Down`** (`INPUT_CHARACTER_WHEEL` / `INPUT_HUD_SPECIAL` suppressed while holding; ignores presses while `Create/View` or `Options/Menu` or `L1` is held so VIper's `Create + D-Pad Down` mod menu chord and weapon-wheel navigation never collide).
+    - **Full `D-Pad Controls` preset** also updated with complete 4-way D-Pad suppression + post-action suppression tail and menu-chord guard, and keyboard `Q`/`E`/`Alt` inputs no longer bleed into controller detection when a pad is connected or keyboard is active.
+- **Fixed: Gun Execution sometimes falsely reporting `"Equip a gun to execute"` while carrying a firearm!**
+  - **Root cause**: `player_held_firearm` previously depended on `Ped::weapon_in_hand()` (which gated on `IS_PED_ARMED(h, 7)`) plus a narrow weapon-group allowlist (`is_weapon_group_firearm`), rejecting GTA VI firearms in unnamed weapon groups (e.g. `0xDC8F_B3E9`) or unlisted/dropped weapon hashes when `IS_PED_ARMED(h, 2)` returned `false`, and failing whenever `L1` weapon-wheel / quick-holster / draw transitions transiently reported `HANDS`/`0` or when the player's gun was holstered.
+  - **4-Tier Bulletproof Firearm Detection + Diagnostic Logging**:
+    1. Reads raw `GET_CURRENT_PED_WEAPON` (without `IS_PED_ARMED` gate) AND direct `CPedWeaponManager` right-hand `EQUIP_SLOTS_GET_WEAPON_HASH(slots, 0)` + `IS_PED_ARMED` bitmask (`melee | guns | thrown`).
+    2. Switches from a narrow allowlist to a **strict non-firearm denylist** (rejecting only unarmed/hands and known `Melee`/`Thrown` weapons, while accepting all GTA VI firearms including unnamed/unknown firearm hashes).
+    3. Falls back to the **last-held firearm** (3 s grace window or still in inventory) if `L1`/reload/draw transiently cleared the current weapon, and to any **holstered firearm in inventory** (preferring sidearms/pistols first, automatically calling `select_weapon` to draw it for the shot).
+    4. Logs exact `raw_weapon`, `slot0`, `armed_bits`, `category`, `last_gun`, `inv_gun`, `resolved`, and `source` on every Execute press for instant diagnostics.
+
 ## v0.1.17
 
 - **Fixed: throwing / shoving a hostage (`3` / `L1+Circle` / `LB+B` / `D-Pad Left`) now genuinely launches and tumbles them through the air!**
